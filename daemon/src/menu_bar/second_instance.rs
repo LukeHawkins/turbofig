@@ -149,6 +149,22 @@ mod tests {
     }
 
     #[test]
+    fn a_bound_listener_that_has_not_accepted_yet_is_listening_and_keeps_a_queued_message() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let socket_path = dir.path().join("app.sock");
+        let listener = bind(&socket_path).expect("bind");
+        // No accept call yet: the app is still starting.
+        assert!(is_listening(&socket_path));
+        assert!(send(&socket_path, SignalMessage::OpenAbout).expect("send"));
+        let (stream, _) = listener.accept().expect("accept");
+        let first = read(stream);
+        // The probe connection queued first reads as empty.
+        assert_eq!(first, None);
+        let (stream, _) = listener.accept().expect("accept");
+        assert_eq!(read(stream), Some(SignalMessage::OpenAbout));
+    }
+
+    #[test]
     fn is_listening_is_false_with_no_socket_file() {
         let dir = tempfile::tempdir().expect("tempdir");
         assert!(!is_listening(&dir.path().join("app.sock")));

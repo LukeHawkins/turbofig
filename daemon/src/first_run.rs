@@ -368,6 +368,13 @@ pub fn onboarding_side_effects_allowed(quiet: Option<QuietLaunch>) -> bool {
     quiet != Some(QuietLaunch::AlreadyRunning)
 }
 
+/// The `prepared` result the text fallback reuses when a scripted call finds the
+/// app running: `Some((false, false))` (no copy, no Figma open), whether or not
+/// the bundle install worked. `None` for every other case.
+pub fn skipped_prepare(quiet: Option<QuietLaunch>) -> Option<(bool, bool)> {
+    (!onboarding_side_effects_allowed(quiet)).then_some((false, false))
+}
+
 /// The one open step the bare command takes after install.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LaunchStep {
@@ -917,6 +924,18 @@ mod tests {
             QuietLaunch::LaunchBackground
         )));
         assert!(onboarding_side_effects_allowed(None));
+    }
+
+    #[test]
+    fn skipped_prepare_blocks_the_text_fallback_only_for_a_running_app() {
+        // The result does not depend on whether the install worked.
+        assert_eq!(
+            skipped_prepare(Some(QuietLaunch::AlreadyRunning)),
+            Some((false, false))
+        );
+        assert_eq!(skipped_prepare(Some(QuietLaunch::LaunchForeground)), None);
+        assert_eq!(skipped_prepare(Some(QuietLaunch::LaunchBackground)), None);
+        assert_eq!(skipped_prepare(None), None);
     }
 
     #[test]

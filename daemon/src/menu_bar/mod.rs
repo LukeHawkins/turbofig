@@ -593,8 +593,8 @@ pub async fn run_menu_bar_app() {
         }
     });
 
-    // The second-instance signal listener: binds <home>/app.sock and, for
-    // every connection, forwards its message (open-about or quit) into the
+    // The second-instance signal listener: serves the <home>/app.sock bound
+    // early (right after the lock) and, for every connection, forwards its message (open-about or quit) into the
     // event loop. A bind failure here is a warning, not fatal: the app
     // still works, a second launch (or `turbofig uninstall`) just will not
     // be able to signal this one (it logs its own warning and exits).

@@ -950,8 +950,8 @@ fn try_app_first_run(
     // prints the steps.
     // Even when the install failed, a scripted call on a running app must not
     // let the text fallback copy or open Figma.
-    if !turbofig::first_run::onboarding_side_effects_allowed(quiet) {
-        *prepared = Some((false, false));
+    if let Some(skipped) = turbofig::first_run::skipped_prepare(quiet) {
+        *prepared = Some(skipped);
     }
     let steps = if bundle_install_err.is_none() && first_run {
         let manifest_path = home.join("figma-plugin").join("manifest.json");
@@ -1707,17 +1707,6 @@ mod tests {
         });
         assert_eq!(done, (false, true));
         assert_eq!(calls, 1);
-    }
-
-    #[test]
-    fn a_skipped_first_run_prepare_stops_the_text_fallback_copying_or_opening() {
-        let mut calls = 0;
-        let skipped = prepared_or(Some((false, false)), || {
-            calls += 1;
-            (true, true)
-        });
-        assert_eq!(skipped, (false, false));
-        assert_eq!(calls, 0);
     }
 
     #[cfg(target_os = "macos")]
