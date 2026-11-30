@@ -55,6 +55,12 @@ pub fn signal_open_about_running_app(home: &Path) -> std::io::Result<bool> {
     )
 }
 
+/// True when an app instance holds `<home>/app.lock`. Drops the probe lock at
+/// once, so a launch that follows can take it. A lock error reads as not running.
+pub fn app_is_running(home: &Path) -> bool {
+    matches!(lock::try_acquire(&home.join("app.lock")), Ok(None))
+}
+
 /// Asks a running app instance (if any) to quit, then waits until
 /// `<home>/app.lock` is free or `deadline` elapses. Used by the bare
 /// `turbofig` command after it refreshes an outdated `turbofig.app`

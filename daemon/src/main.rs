@@ -958,22 +958,33 @@ fn try_app_first_run(
                 turbofig::menu_bar::signal_open_about_running_app(&home),
                 Ok(true)
             );
-        match turbofig::first_run::about_action(delivered) {
-            turbofig::first_run::AboutAction::ReopenAbout => {
+        let quiet = about_signal_skipped.then(|| {
+            turbofig::first_run::quiet_launch(
+                turbofig::menu_bar::app_is_running(&home),
+                !home.join("plugin-seen").exists(),
+            )
+        });
+        let new_instance = matches!(
+            turbofig::upgrade::open_mode_after_refresh(was_outdated, app_was_running),
+            turbofig::upgrade::OpenMode::NewInstance
+        );
+        match (quiet, turbofig::first_run::about_action(delivered)) {
+            (Some(turbofig::first_run::QuietLaunch::AlreadyRunning), _) => true,
+            (Some(turbofig::first_run::QuietLaunch::LaunchBackground), _) => {
+                opener_for_run().open_background(&bundle_dir, new_instance)
+            }
+            (_, turbofig::first_run::AboutAction::ReopenAbout) => {
                 about_reopened = true;
                 true
             }
-            turbofig::first_run::AboutAction::LaunchApp => {
+            (_, turbofig::first_run::AboutAction::LaunchApp) => {
                 // After a refresh quit an app, open a NEW instance (`open -n`):
                 // a plain `open` can re-activate the old instance while it is
                 // still exiting.
-                match turbofig::upgrade::open_mode_after_refresh(was_outdated, app_was_running) {
-                    turbofig::upgrade::OpenMode::NewInstance => {
-                        opener_for_run().open_new_instance(&bundle_dir)
-                    }
-                    turbofig::upgrade::OpenMode::Plain => {
-                        opener_for_run().open_url(&bundle_dir.display().to_string())
-                    }
+                if new_instance {
+                    opener_for_run().open_new_instance(&bundle_dir)
+                } else {
+                    opener_for_run().open_url(&bundle_dir.display().to_string())
                 }
             }
         }

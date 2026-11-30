@@ -974,6 +974,16 @@ fn fd_has_data(fd: libc::c_int, wait: Duration) -> bool {
     if !fd_ready(fd, wait) {
         return false;
     }
+    // A regular file (`turbofig < job.json`): FIONREAD fails on Linux, so
+    // compare the size with the current offset.
+    // SAFETY: stat and lseek only read fd state; `st` is a valid out pointer.
+    unsafe {
+        let mut st: libc::stat = std::mem::zeroed();
+        if libc::fstat(fd, &mut st) == 0 && (st.st_mode & libc::S_IFMT) == libc::S_IFREG {
+            let at = libc::lseek(fd, 0, libc::SEEK_CUR);
+            return at >= 0 && st.st_size > at;
+        }
+    }
     let mut queued: libc::c_int = 0;
     // SAFETY: FIONREAD writes one c_int through the pointer.
     let rc = unsafe { libc::ioctl(fd, libc::FIONREAD as _, &mut queued) };
@@ -2129,5 +2139,23 @@ mod tests {
         assert!(fd_has_data(r, Duration::from_millis(500)));
         close(writer.join().unwrap());
         close(r);
+    }
+
+    #[test]
+    fn fd_has_data_on_a_regular_file_means_size_beyond_the_offset() {
+        use std::os::fd::AsRawFd;
+        let dir = tempfile::tempdir().unwrap();
+        let full = dir.path().join("full.json");
+        std::fs::write(&full, b"{}").unwrap();
+        let empty = dir.path().join("empty.json");
+        std::fs::write(&empty, b"").unwrap();
+        let f = std::fs::File::open(&full).unwrap();
+        assert!(fd_has_data(f.as_raw_fd(), Duration::from_millis(50)));
+        let e = std::fs::File::open(&empty).unwrap();
+        assert!(!fd_has_data(e.as_raw_fd(), Duration::from_millis(50)));
+        let mut f = f;
+        let mut sink = Vec::new();
+        std::io::Read::read_to_end(&mut f, &mut sink).unwrap();
+        assert!(!fd_has_data(f.as_raw_fd(), Duration::from_millis(50)));
     }
 }

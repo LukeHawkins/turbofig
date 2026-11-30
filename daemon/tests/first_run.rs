@@ -206,3 +206,52 @@ async fn bare_turbofig_second_run_with_an_existing_marker_prints_a_short_status(
     // Give the stop request a moment to land before the temp dir drops.
     tokio::time::sleep(Duration::from_millis(50)).await;
 }
+
+#[tokio::test]
+async fn bare_turbofig_with_piped_stdin_data_prints_the_js_hint_and_starts_nothing() {
+    use std::process::Stdio;
+    use tokio::io::AsyncWriteExt;
+
+    let home = tempfile::tempdir().expect("temp home");
+    let (mcp_port, ws_port) = common::free_port_pair();
+    let clipboard_record = home.path().join("clipboard-record.txt");
+    let clipboard_record_str = clipboard_record.display().to_string();
+    assert_safe_turbofig_spawn(
+        &[],
+        &[
+            (
+                "TURBOFIG_TEST_FAKE_CLIPBOARD",
+                clipboard_record_str.as_str(),
+            ),
+            ("TURBOFIG_TEST_FAKE_OPENER", "success"),
+        ],
+    );
+    let mut child = Command::new(BIN)
+        .env("TURBOFIG_MCP_PORT", mcp_port.to_string())
+        .env("TURBOFIG_WS_PORT", ws_port.to_string())
+        .env("TURBOFIG_BRIDGE_DIR", home.path())
+        .env("TURBOFIG_TEST_FAKE_CLIPBOARD", &clipboard_record)
+        .env("TURBOFIG_TEST_FAKE_OPENER", "success")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn bare turbofig");
+    let mut stdin = child.stdin.take().expect("piped stdin");
+    stdin
+        .write_all(br#"{"op":"screenshot"}"#)
+        .await
+        .expect("write the job text");
+    // Keep the pipe open: the guard must see the data, not wait for EOF.
+    let output = child.wait_with_output().await.expect("wait for turbofig");
+    drop(stdin);
+
+    assert_eq!(output.status.code(), Some(2));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("does not read stdin"), "stderr: {stderr}");
+    assert!(stderr.contains("turbofig js"), "stderr: {stderr}");
+    assert!(output.stdout.is_empty(), "stdout must stay empty");
+    assert!(!home.path().join("app.lock").exists());
+    assert!(!home.path().join("daemon.lock").exists());
+    assert!(!clipboard_record.exists(), "nothing may be copied");
+}

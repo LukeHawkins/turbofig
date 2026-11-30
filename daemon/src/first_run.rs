@@ -94,6 +94,9 @@ pub trait AppOpener {
     /// mid-exit by the time this runs, so `-n` guarantees a fresh launch
     /// rather than macOS just activating the (about to disappear) old one.
     fn open_new_instance(&self, path: &Path) -> bool;
+    /// Opens `path` in the background (`open -g [-n] <path>`): the app starts
+    /// without taking focus. `new_instance` adds `-n`.
+    fn open_background(&self, path: &Path, new_instance: bool) -> bool;
     /// Reveals `path` in a new Finder window, selected (`open -R <path>`).
     /// Used by the About window's "Show in Finder" button, so a user who
     /// cannot find the hidden `~/.turbofig/figma-plugin/` folder in Figma's
@@ -125,6 +128,18 @@ impl AppOpener for RealAppOpener {
     fn open_url(&self, url: &str) -> bool {
         std::process::Command::new("/usr/bin/open")
             .arg(url)
+            .status()
+            .map(|status| status.success())
+            .unwrap_or(false)
+    }
+
+    fn open_background(&self, path: &Path, new_instance: bool) -> bool {
+        let mut cmd = std::process::Command::new("/usr/bin/open");
+        cmd.arg("-g");
+        if new_instance {
+            cmd.arg("-n");
+        }
+        cmd.arg(path)
             .status()
             .map(|status| status.success())
             .unwrap_or(false)
@@ -174,6 +189,10 @@ impl AppOpener for FakeOpener {
     }
 
     fn open_new_instance(&self, _path: &Path) -> bool {
+        self.succeeds
+    }
+
+    fn open_background(&self, _path: &Path, _new_instance: bool) -> bool {
         self.succeeds
     }
 
@@ -314,6 +333,30 @@ pub fn bare_stdin_action(stdin_is_terminal: bool, data_arrived: bool) -> BareStd
         BareStdinAction::RejectStdinData
     } else {
         BareStdinAction::RunWithoutAboutSignal
+    }
+}
+
+/// What a scripted bare call (empty stdin) does about the app.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum QuietLaunch {
+    /// The app holds its lock: run no `open`, send no signal.
+    AlreadyRunning,
+    /// First run: launch as usual. The About auto-open and the Figma steps
+    /// are onboarding an agent relays.
+    LaunchForeground,
+    /// Not a first run: launch without taking focus.
+    LaunchBackground,
+}
+
+/// Pure decision for a scripted bare call: `app_running` is whether
+/// `<home>/app.lock` is held, `first_run` whether `<home>/plugin-seen` is missing.
+pub fn quiet_launch(app_running: bool, first_run: bool) -> QuietLaunch {
+    if app_running {
+        QuietLaunch::AlreadyRunning
+    } else if first_run {
+        QuietLaunch::LaunchForeground
+    } else {
+        QuietLaunch::LaunchBackground
     }
 }
 
@@ -792,5 +835,20 @@ mod tests {
         assert!(text.contains(ABOUT_HINT_QUIET));
         assert!(!text.contains("Run turbofig again"));
         assert!(!text.contains("reopen About"));
+    }
+
+    #[test]
+    fn quiet_launch_never_opens_a_running_app_and_backgrounds_a_later_launch() {
+        assert_eq!(quiet_launch(true, false), QuietLaunch::AlreadyRunning);
+        assert_eq!(quiet_launch(true, true), QuietLaunch::AlreadyRunning);
+        assert_eq!(quiet_launch(false, true), QuietLaunch::LaunchForeground);
+        assert_eq!(quiet_launch(false, false), QuietLaunch::LaunchBackground);
+    }
+
+    #[test]
+    fn fake_opener_reports_the_fixed_result_for_open_background() {
+        let app = Path::new("/Applications/turbofig.app");
+        assert!(FakeOpener::new(true).open_background(app, true));
+        assert!(!FakeOpener::new(false).open_background(app, false));
     }
 }

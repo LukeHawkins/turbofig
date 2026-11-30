@@ -93,6 +93,9 @@ mod tests {
         fn open_new_instance(&self, _path: &Path) -> bool {
             false
         }
+        fn open_background(&self, _path: &Path, _new_instance: bool) -> bool {
+            false
+        }
         fn reveal_in_finder(&self, _path: &Path) -> bool {
             false
         }
