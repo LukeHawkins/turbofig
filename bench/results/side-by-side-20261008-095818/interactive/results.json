@@ -4,7 +4,7 @@
   "sessions": {
     "turbofig": {
       "session_id": "05e71403-4819-4110-a8bc-47fc80a711ac",
-      "cwd": "~/Development/luke-os",
+      "cwd": "~/Development/<personal-repo>",
       "transport": "file-bridge (~/.turbofig/inbox, ~/.turbofig/outbox)",
       "figma_file": "bench-turbofig",
       "baseline_input_tokens_per_turn": 50232
@@ -164,9 +164,9 @@
     "interactive/screenshots/turbofig-runB-bench3.png"
   ],
   "evidence": {
-    "turbofig_slice": "WITHHELD: bench/side-by-side/private-evidence/turbofig-interactive-20261008.jsonl (gitignored). The turbofig session ran in the luke-os repo, which loads a large personal CLAUDE.md/memory; withheld by policy regardless of the scoped slice's own scan result, only aggregate numbers published here.",
+    "turbofig_slice": "WITHHELD: bench/side-by-side/private-evidence/turbofig-interactive-20261008.jsonl (gitignored). The turbofig session ran in a personal repo, which loads a large personal CLAUDE.md/memory; withheld by policy regardless of the scoped slice's own scan result, only aggregate numbers published here.",
     "console_slice": "interactive/runs/console.jsonl",
-    "privacy_scan": "both scoped benchmark-prompt slices scanned for a list of private terms (case-insensitive): no matches in either scoped slice. console.jsonl published as-is. turbofig's slice withheld anyway per the luke-os-repo privacy policy (see turbofig_slice note)."
+    "privacy_scan": "both scoped benchmark-prompt slices scanned for a list of private terms (case-insensitive): no matches in either scoped slice. console.jsonl published as-is. turbofig's slice withheld anyway per the personal-repo privacy policy (see turbofig_slice note)."
   },
   "rerun_see_also": "interactive/rerun-results.json (Run B: neutral headless re-run, lower baseline, combined table in results.md)"
 }

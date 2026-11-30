@@ -61,7 +61,7 @@ Metrics that got worse: the connect prompt (once per session), the reply to `exe
 - Machine: Apple M2, macOS 26.7.1. Rust 1.99.0, Bun 1.4.2.
 - Tokenizer: `js-tiktoken` 1.0.21, `o200k_base` (and `cl100k_base` for item 1).
 - Builds: `cargo build --release` for each tree (the baseline in a git worktree at `fbe7143`; the plugin `dist` was built first in each tree). Separate `CARGO_TARGET_DIR` per build.
-- Scripts and raw data: `/private/tmp/claude-502/-Users-l-hawkins-Development-luke-os/eb187496-2583-4b89-a489-e8160dff049f/scratchpad/bench/` (`fakeplugin/fake.ts`, `docs.ts`, `sizes.ts`, `shot.ts`, `imgbench/`, `harness-*.json`, `sizes-*.json`, `tools-*.json`, `docs.json`). They are not part of the repo.
+- Scripts and raw data: a local scratch folder (not published) (`fakeplugin/fake.ts`, `docs.ts`, `sizes.ts`, `shot.ts`, `imgbench/`, `harness-*.json`, `sizes-*.json`, `tools-*.json`, `docs.json`). They are not part of the repo.
 
 ## Raw numbers
 

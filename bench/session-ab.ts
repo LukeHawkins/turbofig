@@ -46,7 +46,9 @@ interface Args {
 function parseArgs(argv: string[]): Args {
   const a: Args = {
     label: "",
-    bin: "/Users/l.hawkins/Development/turbofig/target/release/turbofig",
+    bin:
+      process.env.TURBOFIG_BIN ??
+      join(import.meta.dir, "..", "target", "release", "turbofig"),
     runs: 3,
     model: "claude-sonnet-5-5",
     maxTurns: 40,

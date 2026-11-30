@@ -1,6 +1,6 @@
 # Interactive side-by-side: turbofig vs figma-console-mcp (2026-10-08)
 
-**This file covers Run A** (turbofig interactive, in `luke-os`) vs console.
+**This file covers Run A** (turbofig interactive, in a personal repo) vs console.
 A second turbofig run, **Run B** (neutral headless re-run, fairer host-repo
 baseline), was added afterwards: full detail in `rerun-results.md`. The
 combined table below both runs against console.
@@ -13,7 +13,7 @@ setup, Prompt 2b recolour, Prompt 3 hero section). turbofig ran first for every
 prompt.
 
 - **turbofig session**: `05e71403-4819-4110-a8bc-47fc80a711ac`, cwd
-  `~/Development/luke-os`, file-bridge transport (`~/.turbofig/inbox` /
+  `~/Development/<personal-repo>`, file-bridge transport (`~/.turbofig/inbox` /
   `outbox`), Figma file `bench-turbofig`.
 - **console session**: `5c067b95-f804-40bd-8e52-aa5e394dae1b`, cwd
   `~/Development/flow-mcp`, curl to `http://127.0.0.1:3846/mcp`
@@ -36,8 +36,8 @@ its estimate falls back to the median of turbofig's other three prompt tool
 times. All approval-wait and AI-working-time numbers are marked
 `estimated` in `results.json`.
 
-**Fairness correction (NET tokens).** The turbofig session ran inside the
-`luke-os` repo, which loads a much larger `CLAUDE.md` + memory than
+**Fairness correction (NET tokens).** The turbofig session ran inside a
+personal repo, which loads a much larger `CLAUDE.md` + memory than
 `flow-mcp`'s, so turbofig's baseline (fixed) per-turn input cost is higher
 before any Figma work happens. Reporting raw tokens alone penalises
 turbofig for its host repo, not for the tool. For each session:
@@ -109,7 +109,7 @@ Treat this as a single-run signal, not a settled result (see Caveats).
 Run B (`1d2cf7b2-1aa9-4837-8045-5fe9ee10d372`) repeats the same 4 prompts
 headless, in the neutral `turbofig-scratch` cwd, as one continuous
 `claude -p` / `--resume` chain. It has a much lower baseline (38,966
-tokens/turn vs Run A's 50,232), confirming the fairness concern: `luke-os`'s
+tokens/turn vs Run A's 50,232), confirming the fairness concern: the personal repo's
 CLAUDE.md/memory really was inflating Run A's fixed per-turn cost. Full
 detail and verification: `rerun-results.md` / `rerun-results.json`.
 
@@ -117,7 +117,7 @@ Ratio column = console divided by Run B (console's AI working time has no
 reconnect-dependent estimate issue here; Run B had 0 approvals throughout,
 same as Run A, so its AI working time equals its wall time).
 
-| Prompt | Metric | Run A (luke-os, interactive) | Run B (neutral, headless) | console (interactive) | ratio (console/B) |
+| Prompt | Metric | Run A (personal repo, interactive) | Run B (neutral, headless) | console (interactive) | ratio (console/B) |
 |---|---|---|---|---|---|
 | 1: red square | NET tokens | 10,538 | 13,711 | 52,749 | 3.85x |
 | | Wall (s) | 25.0 | 22.3 | 26.9 | 1.21x |
@@ -225,7 +225,7 @@ connected, roughly 12 minutes before Prompt 1 was sent.
 ## Evidence
 
 - turbofig's scoped transcript slice (the 4 benchmark prompts, home path
-  replaced with `~`) is **withheld**: it ran inside the `luke-os` repo,
+  replaced with `~`) is **withheld**: it ran inside a personal repo,
   which loads a large personal `CLAUDE.md` and memory, so the raw log is
   kept at `bench/side-by-side/private-evidence/turbofig-interactive-20261008.jsonl`
   (gitignored, not committed). Only the aggregate numbers above are

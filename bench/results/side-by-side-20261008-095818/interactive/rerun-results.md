@@ -2,7 +2,7 @@
 
 ## Why this run exists
 
-Run A (the original interactive turbofig session) ran inside `luke-os`,
+Run A (the original interactive turbofig session) ran inside a personal repo,
 whose `CLAUDE.md` + memory are much bigger than the console session's host
 repo (`flow-mcp`). Run B repeats the same 4 prompts, headless, in a neutral
 scratch folder whose only project context is turbofig's own file-bridge
