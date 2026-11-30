@@ -76,6 +76,13 @@ pub fn send(path: &Path, message: SignalMessage) -> io::Result<bool> {
     }
 }
 
+/// True when a listener accepts a connection at `path`. Sends nothing and
+/// closes at once: the app's listener reads an empty message as `None` and
+/// ignores it. Any error (missing, refused, stale file) reads as not listening.
+pub fn is_listening(path: &Path) -> bool {
+    UnixStream::connect(path).is_ok()
+}
+
 /// Reads one message off an accepted connection and parses it; `None` for
 /// anything else (a read failure, or content that is not one of the 2 known
 /// messages), which the caller ignores rather than acting on.
@@ -126,6 +133,34 @@ mod tests {
             accepted.join().expect("join accept thread"),
             Some(SignalMessage::Quit)
         );
+    }
+
+    #[test]
+    fn is_listening_is_true_for_a_bound_socket_and_the_empty_connection_reads_as_none() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let socket_path = dir.path().join("app.sock");
+        let listener = bind(&socket_path).expect("bind");
+        let accepted = std::thread::spawn(move || {
+            let (stream, _addr) = listener.accept().expect("accept");
+            read(stream)
+        });
+        assert!(is_listening(&socket_path));
+        assert_eq!(accepted.join().expect("join accept thread"), None);
+    }
+
+    #[test]
+    fn is_listening_is_false_with_no_socket_file() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        assert!(!is_listening(&dir.path().join("app.sock")));
+    }
+
+    #[test]
+    fn is_listening_is_false_for_a_stale_socket_file_with_no_listener() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let socket_path = dir.path().join("app.sock");
+        drop(bind(&socket_path).expect("bind"));
+        assert!(socket_path.exists(), "the socket file stays after the drop");
+        assert!(!is_listening(&socket_path));
     }
 
     #[test]

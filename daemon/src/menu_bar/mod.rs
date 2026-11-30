@@ -55,10 +55,11 @@ pub fn signal_open_about_running_app(home: &Path) -> std::io::Result<bool> {
     )
 }
 
-/// True when an app instance holds `<home>/app.lock`. Drops the probe lock at
-/// once, so a launch that follows can take it. A lock error reads as not running.
+/// True when a running app listens on `<home>/app.sock`. The probe connects,
+/// sends nothing and closes, so it never takes `<home>/app.lock` (a flock
+/// probe could make an app that is starting see the lock taken and exit).
 pub fn app_is_running(home: &Path) -> bool {
-    matches!(lock::try_acquire(&home.join("app.lock")), Ok(None))
+    second_instance::is_listening(&home.join("app.sock"))
 }
 
 /// Asks a running app instance (if any) to quit, then waits until

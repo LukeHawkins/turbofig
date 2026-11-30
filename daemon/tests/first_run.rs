@@ -212,9 +212,12 @@ async fn bare_turbofig_with_piped_stdin_data_prints_the_js_hint_and_starts_nothi
     use std::process::Stdio;
     use tokio::io::AsyncWriteExt;
 
+    let _serial = common::serial_process_test().await;
     let home = tempfile::tempdir().expect("temp home");
     let (mcp_port, ws_port) = common::free_port_pair();
     let clipboard_record = home.path().join("clipboard-record.txt");
+    // Stops a daemon if the guard ever regressed and started one.
+    let _guard = common::DaemonGuard::new(home.path(), mcp_port);
     let clipboard_record_str = clipboard_record.display().to_string();
     assert_safe_turbofig_spawn(
         &[],

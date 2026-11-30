@@ -9,10 +9,16 @@ Releases are listed below, newest first. Unreleased changes go under [Unreleased
 
 ### Changed
 
-- Bare `turbofig` no longer pops the About window for an AI agent. When stdin
-  is not a terminal and data arrives (a mistyped `turbofig js`), it does
-  nothing, prints a hint, and exits 2. When stdin is not a terminal and empty,
-  it never re-opens About on a running app. A terminal run is unchanged.
+- Bare `turbofig` no longer pops the About window for a script or an AI agent.
+  - Typed in a terminal: it re-opens About as before.
+  - Data arrives on stdin (a pipe or a redirected file, such as a mistyped
+    `turbofig js`): it does nothing, prints a hint, and exits 2.
+  - Scripted with empty stdin: it never opens or focuses a running app.
+    If the app is not running and this is not a first run, it starts the app
+    in the background with no About window.
+  - A first run keeps its onboarding once: the About window, the Figma open
+    and the clipboard copy. A scripted call on a running app skips the Figma
+    open and the clipboard copy, and still prints the setup steps.
 
 ## [0.2.1] - 2026-11-27
 

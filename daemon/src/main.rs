@@ -932,13 +932,33 @@ fn try_app_first_run(
         println!("Updated turbofig.app and restarted it.");
     }
 
+    // A scripted call (empty stdin) decides here, before any onboarding side
+    // effect, whether it may touch the app at all.
+    let first_run = !home.join("plugin-seen").exists();
+    let quiet = about_signal_skipped.then(|| {
+        turbofig::first_run::quiet_launch(
+            app_was_running,
+            !app_was_running && turbofig::menu_bar::app_is_running(&home),
+            first_run,
+        )
+    });
+
     // On a first run (no plugin-seen marker) the app path also does what the
     // text fallback does: copy the manifest path and open Figma Desktop, and
-    // print the Figma steps for the user (or the agent) to relay.
-    let steps = if bundle_install_err.is_none() && !home.join("plugin-seen").exists() {
+    // print the Figma steps for the user (or the agent) to relay. A scripted
+    // call on a running app skips the copy and the Figma open, and still
+    // prints the steps.
+    let steps = if bundle_install_err.is_none() && first_run {
         let manifest_path = home.join("figma-plugin").join("manifest.json");
-        let clipboard_copied = clipboard_for_run().copy(&manifest_path.display().to_string());
-        let figma_opened = opener_for_run().open_figma();
+        let (clipboard_copied, figma_opened) =
+            if turbofig::first_run::onboarding_side_effects_allowed(quiet) {
+                (
+                    clipboard_for_run().copy(&manifest_path.display().to_string()),
+                    opener_for_run().open_figma(),
+                )
+            } else {
+                (false, false)
+            };
         *prepared = Some((clipboard_copied, figma_opened));
         Some(turbofig::first_run::setup_steps_text(
             &manifest_path,
@@ -958,35 +978,25 @@ fn try_app_first_run(
                 turbofig::menu_bar::signal_open_about_running_app(&home),
                 Ok(true)
             );
-        let quiet = about_signal_skipped.then(|| {
-            turbofig::first_run::quiet_launch(
-                turbofig::menu_bar::app_is_running(&home),
-                !home.join("plugin-seen").exists(),
-            )
-        });
         let new_instance = matches!(
             turbofig::upgrade::open_mode_after_refresh(was_outdated, app_was_running),
             turbofig::upgrade::OpenMode::NewInstance
         );
-        match (quiet, turbofig::first_run::about_action(delivered)) {
-            (Some(turbofig::first_run::QuietLaunch::AlreadyRunning), _) => true,
-            (Some(turbofig::first_run::QuietLaunch::LaunchBackground), _) => {
-                opener_for_run().open_background(&bundle_dir, new_instance)
-            }
-            (_, turbofig::first_run::AboutAction::ReopenAbout) => {
+        // After a refresh quit an app, open a NEW instance (`open -n`): a
+        // plain `open` can re-activate the old instance while it is still
+        // exiting.
+        use turbofig::first_run::LaunchStep;
+        match turbofig::first_run::launch_step(quiet, delivered, new_instance) {
+            LaunchStep::NoOpen => true,
+            LaunchStep::ReopenAbout => {
                 about_reopened = true;
                 true
             }
-            (_, turbofig::first_run::AboutAction::LaunchApp) => {
-                // After a refresh quit an app, open a NEW instance (`open -n`):
-                // a plain `open` can re-activate the old instance while it is
-                // still exiting.
-                if new_instance {
-                    opener_for_run().open_new_instance(&bundle_dir)
-                } else {
-                    opener_for_run().open_url(&bundle_dir.display().to_string())
-                }
+            LaunchStep::OpenBackground { new_instance } => {
+                opener_for_run().open_background(&bundle_dir, new_instance)
             }
+            LaunchStep::OpenNewInstance => opener_for_run().open_new_instance(&bundle_dir),
+            LaunchStep::OpenPlain => opener_for_run().open_url(&bundle_dir.display().to_string()),
         }
     } else {
         false

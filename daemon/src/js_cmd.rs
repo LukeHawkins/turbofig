@@ -974,8 +974,8 @@ fn fd_has_data(fd: libc::c_int, wait: Duration) -> bool {
     if !fd_ready(fd, wait) {
         return false;
     }
-    // A regular file (`turbofig < job.json`): FIONREAD fails on Linux, so
-    // compare the size with the current offset.
+    // A regular file (`turbofig < job.json`): `fstat` gives the exact size,
+    // so the remaining bytes are the size minus the current offset.
     // SAFETY: stat and lseek only read fd state; `st` is a valid out pointer.
     unsafe {
         let mut st: libc::stat = std::mem::zeroed();

@@ -348,15 +348,53 @@ pub enum QuietLaunch {
     LaunchBackground,
 }
 
-/// Pure decision for a scripted bare call: `app_running` is whether
-/// `<home>/app.lock` is held, `first_run` whether `<home>/plugin-seen` is missing.
-pub fn quiet_launch(app_running: bool, first_run: bool) -> QuietLaunch {
-    if app_running {
+/// Pure decision for a scripted bare call. `refresh_quit_app`: this run just
+/// asked an outdated app to quit; its lock may still be held, so a probe
+/// cannot be trusted and the app counts as not running. `app_listening`: the
+/// probe of `<home>/app.sock`. `first_run`: `<home>/plugin-seen` is missing.
+pub fn quiet_launch(refresh_quit_app: bool, app_listening: bool, first_run: bool) -> QuietLaunch {
+    if !refresh_quit_app && app_listening {
         QuietLaunch::AlreadyRunning
     } else if first_run {
         QuietLaunch::LaunchForeground
     } else {
         QuietLaunch::LaunchBackground
+    }
+}
+
+/// Whether the first-run clipboard copy and Figma open may happen. A scripted
+/// call with the app already running skips both; the steps still print.
+pub fn onboarding_side_effects_allowed(quiet: Option<QuietLaunch>) -> bool {
+    quiet != Some(QuietLaunch::AlreadyRunning)
+}
+
+/// The one open step the bare command takes after install.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LaunchStep {
+    /// No `open`, no signal.
+    NoOpen,
+    /// A running app took the OpenAbout signal.
+    ReopenAbout,
+    /// `open -g [-n]`: start without taking focus.
+    OpenBackground { new_instance: bool },
+    /// `open -n`.
+    OpenNewInstance,
+    /// Plain `open`.
+    OpenPlain,
+}
+
+/// Pure routing of the open step. `quiet` is `Some` for a scripted call.
+pub fn launch_step(
+    quiet: Option<QuietLaunch>,
+    about_delivered: bool,
+    new_instance: bool,
+) -> LaunchStep {
+    match (quiet, about_action(about_delivered)) {
+        (Some(QuietLaunch::AlreadyRunning), _) => LaunchStep::NoOpen,
+        (Some(QuietLaunch::LaunchBackground), _) => LaunchStep::OpenBackground { new_instance },
+        (_, AboutAction::ReopenAbout) => LaunchStep::ReopenAbout,
+        (_, AboutAction::LaunchApp) if new_instance => LaunchStep::OpenNewInstance,
+        (_, AboutAction::LaunchApp) => LaunchStep::OpenPlain,
     }
 }
 
@@ -839,10 +877,70 @@ mod tests {
 
     #[test]
     fn quiet_launch_never_opens_a_running_app_and_backgrounds_a_later_launch() {
-        assert_eq!(quiet_launch(true, false), QuietLaunch::AlreadyRunning);
-        assert_eq!(quiet_launch(true, true), QuietLaunch::AlreadyRunning);
-        assert_eq!(quiet_launch(false, true), QuietLaunch::LaunchForeground);
-        assert_eq!(quiet_launch(false, false), QuietLaunch::LaunchBackground);
+        assert_eq!(
+            quiet_launch(false, true, false),
+            QuietLaunch::AlreadyRunning
+        );
+        assert_eq!(quiet_launch(false, true, true), QuietLaunch::AlreadyRunning);
+        assert_eq!(
+            quiet_launch(false, false, true),
+            QuietLaunch::LaunchForeground
+        );
+        assert_eq!(
+            quiet_launch(false, false, false),
+            QuietLaunch::LaunchBackground
+        );
+    }
+
+    #[test]
+    fn quiet_launch_after_a_timed_out_refresh_quit_still_launches() {
+        // The old app still listens, but it was asked to quit: launch the new one.
+        assert_eq!(
+            quiet_launch(true, true, false),
+            QuietLaunch::LaunchBackground
+        );
+        assert_eq!(
+            quiet_launch(true, true, true),
+            QuietLaunch::LaunchForeground
+        );
+    }
+
+    #[test]
+    fn onboarding_side_effects_are_skipped_only_for_a_scripted_call_on_a_running_app() {
+        assert!(!onboarding_side_effects_allowed(Some(
+            QuietLaunch::AlreadyRunning
+        )));
+        assert!(onboarding_side_effects_allowed(Some(
+            QuietLaunch::LaunchForeground
+        )));
+        assert!(onboarding_side_effects_allowed(Some(
+            QuietLaunch::LaunchBackground
+        )));
+        assert!(onboarding_side_effects_allowed(None));
+    }
+
+    #[test]
+    fn launch_step_routes_every_combination() {
+        use QuietLaunch::*;
+        for delivered in [false, true] {
+            for ni in [false, true] {
+                assert_eq!(
+                    launch_step(Some(AlreadyRunning), delivered, ni),
+                    LaunchStep::NoOpen
+                );
+                assert_eq!(
+                    launch_step(Some(LaunchBackground), delivered, ni),
+                    LaunchStep::OpenBackground { new_instance: ni }
+                );
+            }
+        }
+        // Foreground (first run) and the human path follow the About signal.
+        for quiet in [Some(LaunchForeground), None] {
+            assert_eq!(launch_step(quiet, true, false), LaunchStep::ReopenAbout);
+            assert_eq!(launch_step(quiet, true, true), LaunchStep::ReopenAbout);
+            assert_eq!(launch_step(quiet, false, true), LaunchStep::OpenNewInstance);
+            assert_eq!(launch_step(quiet, false, false), LaunchStep::OpenPlain);
+        }
     }
 
     #[test]
