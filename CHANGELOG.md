@@ -7,6 +7,8 @@ Releases are listed below, newest first. Unreleased changes go under [Unreleased
 
 ## [Unreleased]
 
+## [0.2.2] - 2026-11-30
+
 ### Changed
 
 - Bare `turbofig` no longer pops the About window for a script or an AI agent.
