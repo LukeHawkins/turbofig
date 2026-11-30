@@ -1,4 +1,5 @@
 use clap::Parser;
+use std::io::IsTerminal;
 use std::path::Path;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -282,8 +283,22 @@ async fn cmd_run_or_app_mode() {
             return;
         }
     }
-    cmd_run().await
+    // Not a terminal: a script or an AI agent. Piped job text is a mistyped
+    // `turbofig js`; an empty stdin runs as usual but never pops About.
+    let stdin_is_terminal = std::io::stdin().is_terminal();
+    let data_arrived = !stdin_is_terminal && turbofig::js_cmd::stdin_has_data(BARE_STDIN_WAIT);
+    match turbofig::first_run::bare_stdin_action(stdin_is_terminal, data_arrived) {
+        turbofig::first_run::BareStdinAction::Run => cmd_run(false).await,
+        turbofig::first_run::BareStdinAction::RunWithoutAboutSignal => cmd_run(true).await,
+        turbofig::first_run::BareStdinAction::RejectStdinData => {
+            eprintln!("{}", turbofig::first_run::BARE_STDIN_HINT);
+            std::process::exit(2);
+        }
+    }
 }
+
+/// How long the bare `turbofig` command waits for data on a non-terminal stdin.
+const BARE_STDIN_WAIT: std::time::Duration = std::time::Duration::from_millis(100);
 
 /// Dispatches into the real menu-bar app (`turbofig::menu_bar`, step 2).
 /// Never reached unless `running_inside_app_bundle` is true, so this never
@@ -601,7 +616,8 @@ fn opener_for_run() -> Box<dyn turbofig::first_run::AppOpener> {
 /// Safe to repeat any number of times. Exits 0 on success; exits 1, naming
 /// the daemon log path, if the daemon could not be started or never became
 /// healthy.
-async fn cmd_run() {
+#[cfg_attr(not(target_os = "macos"), allow(unused_variables))]
+async fn cmd_run(about_signal_skipped: bool) {
     let mcp_port = turbofig::port_from_env();
     let ws_port = turbofig::ws_port_from_env();
     let home = turbofig::bridge_dir_from_env();
@@ -619,7 +635,7 @@ async fn cmd_run() {
     // below only if either step fails.
     #[cfg(target_os = "macos")]
     {
-        if let Some(text) = try_app_first_run(&mut prepared) {
+        if let Some(text) = try_app_first_run(&mut prepared, about_signal_skipped) {
             // A refresh asks the old app to quit, and the app's quit stops the
             // daemon. The new app starts one again: make sure, so the user is
             // never left with no app and no daemon.
@@ -699,8 +715,8 @@ async fn cmd_run() {
 /// signal would be "delivered" to a dying old app and the refreshed bundle
 /// would never launch, while the output claimed both.
 #[cfg(target_os = "macos")]
-fn open_about_signal_allowed(app_was_running: bool) -> bool {
-    !app_was_running
+fn open_about_signal_allowed(app_was_running: bool, about_signal_skipped: bool) -> bool {
+    !app_was_running && !about_signal_skipped
 }
 
 /// The clipboard and Figma results of a first run: the ones the app path
@@ -875,7 +891,10 @@ fn rename_legacy_bundle_name_if_needed(agents_dir: &Path) {
 /// reaches a running app instead of just re-activating the stale one; see
 /// `app_bundle::app_bundle_outdated`'s build-id comparison.
 #[cfg(target_os = "macos")]
-fn try_app_first_run(prepared: &mut Option<(bool, bool)>) -> Option<String> {
+fn try_app_first_run(
+    prepared: &mut Option<(bool, bool)>,
+    about_signal_skipped: bool,
+) -> Option<String> {
     let own_exe = match std::env::current_exe() {
         Ok(p) => p,
         Err(e) => {
@@ -934,7 +953,7 @@ fn try_app_first_run(prepared: &mut Option<(bool, bool)>) -> Option<String> {
     // no dead end); otherwise launch the bundle.
     let mut about_reopened = false;
     let opened = if bundle_install_err.is_none() {
-        let delivered = open_about_signal_allowed(app_was_running)
+        let delivered = open_about_signal_allowed(app_was_running, about_signal_skipped)
             && matches!(
                 turbofig::menu_bar::signal_open_about_running_app(&home),
                 Ok(true)
@@ -966,6 +985,7 @@ fn try_app_first_run(prepared: &mut Option<(bool, bool)>) -> Option<String> {
         opened,
         used_home_fallback,
         about_reopened,
+        about_signal_skipped,
         steps.as_deref(),
     ) {
         Ok(text) => Some(text),
@@ -1666,8 +1686,15 @@ mod tests {
     #[cfg(target_os = "macos")]
     #[test]
     fn open_about_is_not_signalled_after_the_app_was_asked_to_quit() {
-        assert!(open_about_signal_allowed(false));
-        assert!(!open_about_signal_allowed(true));
+        assert!(open_about_signal_allowed(false, false));
+        assert!(!open_about_signal_allowed(true, false));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn open_about_is_never_signalled_for_a_scripted_bare_call() {
+        assert!(!open_about_signal_allowed(false, true));
+        assert!(!open_about_signal_allowed(true, true));
     }
 
     #[test]

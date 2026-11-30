@@ -7,6 +7,13 @@ Releases are listed below, newest first. Unreleased changes go under [Unreleased
 
 ## [Unreleased]
 
+### Changed
+
+- Bare `turbofig` no longer pops the About window for an AI agent. When stdin
+  is not a terminal and data arrives (a mistyped `turbofig js`), it does
+  nothing, prints a hint, and exits 2. When stdin is not a terminal and empty,
+  it never re-opens About on a running app. A terminal run is unchanged.
+
 ## [0.2.1] - 2026-11-27
 
 ### Added

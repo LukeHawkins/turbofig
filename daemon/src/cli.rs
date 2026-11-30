@@ -21,7 +21,7 @@ use std::time::Duration;
     name = "turbofig",
     version,
     about = "Bridge any AI to Figma.",
-    long_about = "turbofig: the always-on bridge from Figma to any AI agent.\n\nWith no subcommand, starts the daemon detached if it is not already running. On macOS, also installs/refreshes turbofig.app and opens it: look for the tf icon in your menu bar, and choose About turbofig... to get started. On any other OS, or if the app could not be opened, prints a first-run walkthrough (or a short status on a later run) instead. Use `turbofig serve` to run the daemon in the foreground."
+    long_about = "turbofig: the always-on bridge from Figma to any AI agent.\n\nWith no subcommand, starts the daemon detached if it is not already running. On macOS, also installs/refreshes turbofig.app and opens it: look for the tf icon in your menu bar, and choose About turbofig... to get started. On any other OS, or if the app could not be opened, prints a first-run walkthrough (or a short status on a later run) instead. Run from a terminal, it re-opens About when the app is already running. Run from a script or an AI agent (stdin is not a terminal), it never re-opens About. If data arrives on stdin it does nothing, prints a hint and exits 2: pipe job text to `turbofig js` instead. Use `turbofig serve` to run the daemon in the foreground."
 )]
 pub struct Cli {
     #[command(subcommand)]

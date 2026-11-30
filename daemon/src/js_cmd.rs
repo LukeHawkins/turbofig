@@ -939,8 +939,12 @@ const STDIN_FIRST_BYTE_WAIT: Duration = Duration::from_secs(10);
 /// pipe that never gets data and never closes cannot block forever. A regular
 /// file or a closed pipe is ready at once.
 fn stdin_ready(wait: Duration) -> bool {
+    fd_ready(0, wait)
+}
+
+fn fd_ready(fd: libc::c_int, wait: Duration) -> bool {
     let mut fds = libc::pollfd {
-        fd: 0,
+        fd,
         events: libc::POLLIN,
         revents: 0,
     };
@@ -957,6 +961,23 @@ fn stdin_ready(wait: Duration) -> bool {
             return false;
         }
     }
+}
+
+/// True when stdin holds at least one byte within `wait`. EOF (`/dev/null`, a
+/// closed empty pipe) and an open empty pipe both give false, and never block
+/// past `wait`. Used by the bare `turbofig` command to spot piped job text.
+pub fn stdin_has_data(wait: Duration) -> bool {
+    fd_has_data(0, wait)
+}
+
+fn fd_has_data(fd: libc::c_int, wait: Duration) -> bool {
+    if !fd_ready(fd, wait) {
+        return false;
+    }
+    let mut queued: libc::c_int = 0;
+    // SAFETY: FIONREAD writes one c_int through the pointer.
+    let rc = unsafe { libc::ioctl(fd, libc::FIONREAD as _, &mut queued) };
+    rc == 0 && queued > 0
 }
 
 fn stdin_wait() -> Duration {
@@ -2058,5 +2079,55 @@ mod tests {
         let kept =
             crate::secure_fs::read_private_file(&dir.path().join(crate::secure_fs::RESTART_ASKED));
         assert_eq!(kept.as_deref(), Some(key.as_str()));
+    }
+
+    fn pipe_pair() -> (libc::c_int, libc::c_int) {
+        let mut fds = [0 as libc::c_int; 2];
+        // SAFETY: fds holds the 2 ints pipe() fills.
+        assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0);
+        (fds[0], fds[1])
+    }
+
+    fn close(fd: libc::c_int) {
+        // SAFETY: the fd came from pipe() in this test.
+        unsafe { libc::close(fd) };
+    }
+
+    #[test]
+    fn fd_has_data_sees_bytes_and_ignores_an_empty_pipe() {
+        let (r, w) = pipe_pair();
+        let started = Instant::now();
+        assert!(!fd_has_data(r, Duration::from_millis(50)));
+        assert!(started.elapsed() < Duration::from_secs(2));
+        // SAFETY: w is a valid write end; the buffer is 1 byte.
+        assert_eq!(unsafe { libc::write(w, b"x".as_ptr().cast(), 1) }, 1);
+        assert!(fd_has_data(r, Duration::from_millis(50)));
+        close(r);
+        close(w);
+    }
+
+    #[test]
+    fn fd_has_data_is_false_at_eof_and_for_dev_null() {
+        let (r, w) = pipe_pair();
+        close(w);
+        assert!(!fd_has_data(r, Duration::from_millis(50)));
+        close(r);
+        let null = std::fs::File::open("/dev/null").unwrap();
+        let fd = std::os::fd::AsRawFd::as_raw_fd(&null);
+        assert!(!fd_has_data(fd, Duration::from_millis(50)));
+    }
+
+    #[test]
+    fn fd_has_data_catches_a_slow_writer_inside_the_wait() {
+        let (r, w) = pipe_pair();
+        let writer = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(30));
+            // SAFETY: w is a valid write end; the buffer is 1 byte.
+            unsafe { libc::write(w, b"x".as_ptr().cast(), 1) };
+            w
+        });
+        assert!(fd_has_data(r, Duration::from_millis(500)));
+        close(writer.join().unwrap());
+        close(r);
     }
 }

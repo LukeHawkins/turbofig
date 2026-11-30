@@ -294,6 +294,37 @@ pub fn about_action(signal_delivered: bool) -> AboutAction {
     }
 }
 
+/// What the bare `turbofig` command does, from its stdin.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BareStdinAction {
+    /// Stdin is a terminal: a human. Run as usual, About reopens.
+    Run,
+    /// Data arrived on stdin: an agent meant `turbofig js`. Do nothing, hint, exit nonzero.
+    RejectStdinData,
+    /// Stdin is not a terminal and empty: run, but never signal About.
+    RunWithoutAboutSignal,
+}
+
+/// Pure decision: `stdin_is_terminal` and `data_arrived` (only meaningful
+/// when stdin is not a terminal).
+pub fn bare_stdin_action(stdin_is_terminal: bool, data_arrived: bool) -> BareStdinAction {
+    if stdin_is_terminal {
+        BareStdinAction::Run
+    } else if data_arrived {
+        BareStdinAction::RejectStdinData
+    } else {
+        BareStdinAction::RunWithoutAboutSignal
+    }
+}
+
+/// The stderr hint for `BareStdinAction::RejectStdinData`.
+pub const BARE_STDIN_HINT: &str =
+    "turbofig: bare `turbofig` does not read stdin. Did you mean `turbofig js`?";
+
+/// Replaces the "run turbofig again" hint when About was not signalled.
+pub const ABOUT_HINT_QUIET: &str =
+    "About opens from the menu bar icon or by running `turbofig` in Terminal.";
+
 /// The text the bare `turbofig` command prints on macOS once
 /// `turbofig.app` is installed/refreshed and running: 2 lines that point at
 /// the menu bar icon, then (`steps` is `Some`) a blank line and the shared
@@ -303,10 +334,13 @@ pub fn about_action(signal_delivered: bool) -> AboutAction {
 /// Applications folder; `true` (a non-admin account, see
 /// `app_bundle::applications_dir_from_env`) names the per-user fallback.
 /// `about_reopened` adds a line saying a running app was told to re-open
-/// its About window.
+/// its About window. `about_signal_skipped` (a bare call from a script or an
+/// agent) swaps the "run turbofig again" hint for one that makes no claim of
+/// re-opening About.
 pub fn app_first_run_text(
     used_home_fallback: bool,
     about_reopened: bool,
+    about_signal_skipped: bool,
     steps: Option<&str>,
 ) -> String {
     let location = if used_home_fallback {
@@ -314,9 +348,14 @@ pub fn app_first_run_text(
     } else {
         "in your Applications folder"
     };
+    let about_hint = if about_signal_skipped {
+        ABOUT_HINT_QUIET
+    } else {
+        "No icon? Run turbofig again to reopen About."
+    };
     let mut text = format!(
         "turbofig is {location} and your menu bar (look for the tf icon).\n\
-         Click it and choose About turbofig… to get started. No icon? Run turbofig again to reopen About.\n"
+         Click it and choose About turbofig… to get started. {about_hint}\n"
     );
     if about_reopened {
         text.push_str("turbofig was already running: I re-opened the About window.\n");
@@ -338,6 +377,7 @@ pub fn app_first_run_outcome(
     opened: bool,
     used_home_fallback: bool,
     about_reopened: bool,
+    about_signal_skipped: bool,
     steps: Option<&str>,
 ) -> Result<String, String> {
     if let Some(reason) = bundle_install_err {
@@ -349,6 +389,7 @@ pub fn app_first_run_outcome(
     Ok(app_first_run_text(
         used_home_fallback,
         about_reopened,
+        about_signal_skipped,
         steps,
     ))
 }
@@ -609,7 +650,7 @@ mod tests {
 
     #[test]
     fn app_first_run_text_without_steps_is_2_lines_naming_the_tray_icon_and_rerun() {
-        let text = app_first_run_text(false, false, None);
+        let text = app_first_run_text(false, false, false, None);
         let lines: Vec<&str> = text.lines().collect();
         assert_eq!(lines.len(), 2, "must be exactly 2 lines: {text:?}");
         assert!(lines[0].contains("tf icon"));
@@ -622,7 +663,7 @@ mod tests {
     fn app_first_run_text_with_steps_carries_the_shared_steps_and_agent_lines() {
         let manifest = Path::new("/Users/dev/.turbofig/figma-plugin/manifest.json");
         let steps = setup_steps_text(manifest, true, true);
-        let text = app_first_run_text(false, false, Some(&steps));
+        let text = app_first_run_text(false, false, false, Some(&steps));
         assert!(text.ends_with(&steps));
         assert!(text.contains("1. Add the Figma plugin"));
         assert!(text.contains("2. Connect your agent"));
@@ -634,8 +675,8 @@ mod tests {
 
     #[test]
     fn app_first_run_text_says_when_about_was_reopened() {
-        assert!(app_first_run_text(false, true, None).contains("re-opened the About window"));
-        assert!(!app_first_run_text(false, false, None).contains("re-opened"));
+        assert!(app_first_run_text(false, true, false, None).contains("re-opened the About window"));
+        assert!(!app_first_run_text(false, false, false, None).contains("re-opened"));
     }
 
     #[test]
@@ -655,7 +696,7 @@ mod tests {
         let manifest = Path::new("/tmp/manifest.json");
         let steps = setup_steps_text(manifest, false, false);
         assert!(first_run_text("1.2.3", 1, 2, manifest, false, false).ends_with(&steps));
-        assert!(app_first_run_text(false, false, Some(&steps)).ends_with(&steps));
+        assert!(app_first_run_text(false, false, false, Some(&steps)).ends_with(&steps));
     }
 
     #[test]
@@ -666,32 +707,42 @@ mod tests {
 
     #[test]
     fn app_first_run_text_names_the_global_applications_folder_by_default() {
-        let text = app_first_run_text(false, false, None);
+        let text = app_first_run_text(false, false, false, None);
         assert!(text.contains("in your Applications folder"));
         assert!(!text.contains("home folder"));
     }
 
     #[test]
     fn app_first_run_text_names_the_home_fallback_when_asked() {
-        let text = app_first_run_text(true, false, None);
+        let text = app_first_run_text(true, false, false, None);
         assert!(text.contains("in Applications in your home folder"));
     }
 
     #[test]
     fn app_first_run_outcome_succeeds_when_installed_and_opened() {
-        let result = app_first_run_outcome(None, true, false, false, Some("S\n"));
-        assert_eq!(result, Ok(app_first_run_text(false, false, Some("S\n"))));
+        let result = app_first_run_outcome(None, true, false, false, false, Some("S\n"));
+        assert_eq!(
+            result,
+            Ok(app_first_run_text(false, false, false, Some("S\n")))
+        );
     }
 
     #[test]
     fn app_first_run_outcome_carries_the_home_fallback_into_the_text() {
-        let result = app_first_run_outcome(None, true, true, false, None);
-        assert_eq!(result, Ok(app_first_run_text(true, false, None)));
+        let result = app_first_run_outcome(None, true, true, false, false, None);
+        assert_eq!(result, Ok(app_first_run_text(true, false, false, None)));
     }
 
     #[test]
     fn app_first_run_outcome_fails_with_the_install_reason_when_install_fails() {
-        let result = app_first_run_outcome(Some("disk full".to_owned()), true, false, false, None);
+        let result = app_first_run_outcome(
+            Some("disk full".to_owned()),
+            true,
+            false,
+            false,
+            false,
+            None,
+        );
         assert_eq!(
             result,
             Err("could not install turbofig.app: disk full".to_owned())
@@ -700,17 +751,46 @@ mod tests {
 
     #[test]
     fn app_first_run_outcome_fails_when_open_fails_even_though_install_succeeded() {
-        let result = app_first_run_outcome(None, false, false, false, None);
+        let result = app_first_run_outcome(None, false, false, false, false, None);
         assert_eq!(result, Err("could not open turbofig.app".to_owned()));
     }
 
     #[test]
     fn app_first_run_outcome_never_checks_open_when_install_already_failed() {
-        let result =
-            app_first_run_outcome(Some("no space left".to_owned()), true, false, false, None);
+        let result = app_first_run_outcome(
+            Some("no space left".to_owned()),
+            true,
+            false,
+            false,
+            false,
+            None,
+        );
         assert_eq!(
             result,
             Err("could not install turbofig.app: no space left".to_owned())
         );
+    }
+
+    #[test]
+    fn bare_stdin_action_covers_every_input_pair() {
+        assert_eq!(bare_stdin_action(true, false), BareStdinAction::Run);
+        assert_eq!(bare_stdin_action(true, true), BareStdinAction::Run);
+        assert_eq!(
+            bare_stdin_action(false, true),
+            BareStdinAction::RejectStdinData
+        );
+        assert_eq!(
+            bare_stdin_action(false, false),
+            BareStdinAction::RunWithoutAboutSignal
+        );
+    }
+
+    #[test]
+    fn bare_stdin_hint_points_at_js_and_the_quiet_text_claims_no_reopen() {
+        assert!(BARE_STDIN_HINT.contains("turbofig js"));
+        let text = app_first_run_text(false, false, true, None);
+        assert!(text.contains(ABOUT_HINT_QUIET));
+        assert!(!text.contains("Run turbofig again"));
+        assert!(!text.contains("reopen About"));
     }
 }
