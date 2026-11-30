@@ -429,6 +429,11 @@ pub async fn run_menu_bar_app() {
         }
     }
 
+    // Bind the second-instance socket now, right after the lock: the daemon
+    // check below can take seconds, and a probe of `app.sock` must read this
+    // app as running meanwhile. Connections queue until the accept loop starts.
+    let early_socket = second_instance::bind(&home.join("app.sock"));
+
     // The daemon is trusted only after it proves it holds the pairing token.
     match crate::daemon_client::verify_allowing_legacy_in_home(mcp_port, &home).await {
         Ok((health, listener)) => {
@@ -593,8 +598,7 @@ pub async fn run_menu_bar_app() {
     // event loop. A bind failure here is a warning, not fatal: the app
     // still works, a second launch (or `turbofig uninstall`) just will not
     // be able to signal this one (it logs its own warning and exits).
-    let socket_path = home.join("app.sock");
-    match second_instance::bind(&socket_path) {
+    match early_socket {
         Ok(listener) => {
             let about_proxy = proxy.clone();
             std::thread::spawn(move || {
