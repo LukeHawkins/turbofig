@@ -85,6 +85,7 @@ pub(crate) fn busy_json(queue_depth: usize, retry_after_ms: u64) -> Value {
 /// mid-call), instead of waiting out the full request timeout.
 struct PendingGuard {
     state: Arc<AppState>,
+    conn_id: u64,
     id: u64,
     active: bool,
 }
@@ -92,7 +93,7 @@ struct PendingGuard {
 impl Drop for PendingGuard {
     fn drop(&mut self) {
         if self.active {
-            self.state.cancel_pending(self.id);
+            self.state.cancel_pending(self.conn_id, self.id);
         }
     }
 }
@@ -119,6 +120,7 @@ pub(crate) async fn call_plugin(
 
     let mut guard = PendingGuard {
         state: state.clone(),
+        conn_id,
         id,
         active: true,
     };

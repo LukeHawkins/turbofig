@@ -1,0 +1,376 @@
+//! Simulated scale test: many agents on one file, and 20 files at once.
+//!
+//! Each fake plugin behaves like the real one (`plugin/src/code.ts`): one
+//! FIFO queue, a deadline stamped when a job arrives (`timeoutMs`, DECISIONS
+//! #36), `not_started` for a job that expired in the queue, `STARTED` then a
+//! race between the job and its remaining time (`started_unknown` when the
+//! time runs out first), and `STATUS` answered at once, outside the queue.
+//! A job's run time comes from its code (`//d=<ms>`), so a scenario sets a
+//! realistic mix of short and long jobs.
+//!
+//! Each client sends its jobs one after another, like an agent: it waits
+//! `retryAfterMs` and resends on `busy`, resends on `not_started` (safe), and
+//! moves on after `started_unknown` (an agent must check first).
+//!
+//! The tests print one `SCALE` line per scenario (run with `--nocapture`)
+//! and assert only what must hold: every job ends, every ok reply carries
+//! its own token, no request leaks and no connection drops. Timing bounds
+//! are loose on purpose: a slow CI runner must not fail them.
+
+mod common;
+
+use futures_util::{SinkExt, StreamExt};
+use serde_json::{json, Value};
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+use tokio::sync::mpsc;
+use tokio_tungstenite::tungstenite::Message as Tt;
+
+/// The daemon's run budget in these tests. Small, so a few long jobs
+/// queued in the plugin are enough to run a later job out of time.
+const RUN_BUDGET: Duration = Duration::from_millis(400);
+/// Most resends of one job before the client gives up on it.
+const MAX_ATTEMPTS: usize = 400;
+
+/// A fake plugin's job: request id, deadline, run time, reply token.
+struct FakeJob {
+    id: u64,
+    deadline: tokio::time::Instant,
+    run: Duration,
+    token: String,
+}
+
+/// The run time a job's code asks for (`//d=<ms>` on the first line).
+fn run_of(code: &str) -> Duration {
+    code.strip_prefix("//d=")
+        .and_then(|rest| rest.split('\n').next())
+        .and_then(|ms| ms.parse().ok())
+        .map(Duration::from_millis)
+        .unwrap_or(Duration::ZERO)
+}
+
+/// The token a job's code returns (between the first and last quote).
+fn token_of(code: &str) -> String {
+    let a = code.find('"').map(|i| i + 1).unwrap_or(0);
+    let b = code.rfind('"').unwrap_or(code.len());
+    code.get(a..b).unwrap_or_default().to_owned()
+}
+
+/// Starts a WS server on a fresh state with the given admission cap and a
+/// job log channel. Returns the port, the state and the log receiver.
+async fn start_stack(
+    max_inflight: usize,
+) -> (
+    u16,
+    Arc<turbofig::AppState>,
+    mpsc::Receiver<turbofig::job_log::JobRecord>,
+) {
+    let (log_tx, log_rx) = turbofig::job_log::channel(200_000);
+    let state = Arc::new(
+        turbofig::AppState::with_timeout_and_max_inflight(RUN_BUDGET, max_inflight)
+            .with_job_log(log_tx),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind WS port");
+    let port = listener.local_addr().expect("addr").port();
+    let ws_state = state.clone();
+    tokio::spawn(async move {
+        turbofig::serve_ws(listener, ws_state)
+            .await
+            .expect("serve_ws");
+    });
+    (port, state, log_rx)
+}
+
+/// Connects a fake plugin for `file_key` that models the real plugin queue.
+async fn connect_fake_plugin(port: u16, state: &Arc<turbofig::AppState>, file_key: &str) {
+    let ws = common::connect_plugin(port, state.token()).await;
+    let (mut sink, mut stream) = ws.split();
+    sink.send(Tt::Text(
+        json!({"type": "FILE_INFO", "fileKey": file_key, "name": file_key}).to_string(),
+    ))
+    .await
+    .expect("send FILE_INFO");
+    common::wait_for_file_key(state, file_key, common::WAIT_DEADLINE_MS).await;
+
+    // One writer owns the sink; the reader and the queue runner send to it.
+    let (out_tx, mut out_rx) = mpsc::unbounded_channel::<Value>();
+    tokio::spawn(async move {
+        while let Some(v) = out_rx.recv().await {
+            if sink.send(Tt::Text(v.to_string())).await.is_err() {
+                break;
+            }
+        }
+    });
+
+    // The plugin's single FIFO queue.
+    let (job_tx, mut job_rx) = mpsc::unbounded_channel::<FakeJob>();
+    let runner_out = out_tx.clone();
+    tokio::spawn(async move {
+        while let Some(job) = job_rx.recv().await {
+            if tokio::time::Instant::now() >= job.deadline {
+                let _ = runner_out.send(json!({
+                    "type": "RESULT", "requestId": job.id, "ok": false,
+                    "code": "not_started", "error": "expired in the queue"
+                }));
+                continue;
+            }
+            let _ = runner_out.send(json!({"type": "STARTED", "requestId": job.id}));
+            let reply = tokio::select! {
+                _ = tokio::time::sleep(job.run) => json!({
+                    "type": "RESULT", "requestId": job.id, "ok": true, "result": job.token
+                }),
+                _ = tokio::time::sleep_until(job.deadline) => json!({
+                    "type": "RESULT", "requestId": job.id, "ok": false,
+                    "code": "started_unknown", "error": "job timed out"
+                }),
+            };
+            let _ = runner_out.send(reply);
+        }
+    });
+
+    tokio::spawn(async move {
+        while let Some(Ok(Tt::Text(text))) = stream.next().await {
+            let Ok(frame) = serde_json::from_str::<Value>(&text) else {
+                continue;
+            };
+            let Some(id) = frame.get("requestId").and_then(Value::as_u64) else {
+                continue;
+            };
+            match frame.get("type").and_then(Value::as_str) {
+                Some("STATUS") => {
+                    let _ = out_tx.send(json!({"type": "RESULT", "requestId": id, "ok": true}));
+                }
+                Some("EXECUTE") => {
+                    let code = frame.get("code").and_then(Value::as_str).unwrap_or("");
+                    let ms = frame
+                        .get("timeoutMs")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(30_000);
+                    let _ = job_tx.send(FakeJob {
+                        id,
+                        deadline: tokio::time::Instant::now() + Duration::from_millis(ms),
+                        run: run_of(code),
+                        token: token_of(code),
+                    });
+                }
+                _ => {}
+            }
+        }
+    });
+}
+
+/// What one scenario measured.
+#[derive(Default)]
+struct Tally {
+    ok: usize,
+    busy: usize,
+    not_started: usize,
+    started_unknown: usize,
+    other: Vec<Value>,
+    wrong_token: usize,
+    gave_up: usize,
+    /// Wall time from a job's first send to its final reply, in ms.
+    job_ms: Vec<u64>,
+    /// Per client: (finished jobs, time the last job finished).
+    per_client: HashMap<String, (usize, Duration)>,
+}
+
+/// A deterministic run time between 10 and 120 ms for job `n` of a client.
+fn run_ms(file: usize, client: usize, n: usize) -> u64 {
+    10 + ((file * 31 + client * 17 + n * 37) % 111) as u64
+}
+
+/// Runs `clients` agents with `jobs` jobs each against every file in `files`.
+async fn drive(
+    state: &Arc<turbofig::AppState>,
+    files: &[String],
+    clients: usize,
+    jobs: usize,
+) -> (Tally, Duration) {
+    let tally = Arc::new(Mutex::new(Tally::default()));
+    let start = Instant::now();
+    let mut tasks = Vec::new();
+    for (f, file) in files.iter().enumerate() {
+        for c in 0..clients {
+            let state = state.clone();
+            let tally = tally.clone();
+            let file = file.clone();
+            tasks.push(tokio::spawn(async move {
+                let client = format!("{file}-c{c}");
+                for n in 0..jobs {
+                    let token = format!("{file}:{c}:{n}");
+                    let code = format!("//d={}\nreturn \"{token}\";", run_ms(f, c, n));
+                    let first = Instant::now();
+                    let ctx = turbofig::CallCtx {
+                        client: Some(client.as_str()),
+                        ..Default::default()
+                    };
+                    let mut attempts = 0;
+                    loop {
+                        attempts += 1;
+                        if attempts > MAX_ATTEMPTS {
+                            tally.lock().unwrap().gave_up += 1;
+                            break;
+                        }
+                        let v = turbofig::run_execute(&state, &ctx, Some(&file), &code).await;
+                        let code_of = v.get("code").and_then(Value::as_str).unwrap_or("");
+                        if v["ok"] == json!(true) {
+                            let mut t = tally.lock().unwrap();
+                            t.ok += 1;
+                            if v["result"] != json!(token) {
+                                t.wrong_token += 1;
+                            }
+                            break;
+                        }
+                        match code_of {
+                            "busy" => {
+                                tally.lock().unwrap().busy += 1;
+                                let wait = v["retryAfterMs"].as_u64().unwrap_or(50);
+                                tokio::time::sleep(Duration::from_millis(wait)).await;
+                            }
+                            "not_started" => {
+                                tally.lock().unwrap().not_started += 1;
+                            }
+                            "started_unknown" => {
+                                tally.lock().unwrap().started_unknown += 1;
+                                break;
+                            }
+                            _ => {
+                                tally.lock().unwrap().other.push(v);
+                                break;
+                            }
+                        }
+                    }
+                    let mut t = tally.lock().unwrap();
+                    t.job_ms.push(first.elapsed().as_millis() as u64);
+                    let e = t
+                        .per_client
+                        .entry(client.clone())
+                        .or_insert((0, Duration::ZERO));
+                    e.0 += 1;
+                    e.1 = start.elapsed();
+                }
+            }));
+        }
+    }
+    for t in tasks {
+        t.await.expect("client task");
+    }
+    let wall = start.elapsed();
+    let tally = Arc::try_unwrap(tally)
+        .ok()
+        .expect("all clients done")
+        .into_inner()
+        .unwrap();
+    (tally, wall)
+}
+
+fn pct(v: &mut [u64], p: f64) -> u64 {
+    if v.is_empty() {
+        return 0;
+    }
+    v.sort_unstable();
+    let i = ((v.len() as f64 - 1.0) * p).round() as usize;
+    v[i]
+}
+
+/// Prints the `SCALE` line for a scenario. Queue and run times come from
+/// the job log (one record per attempt that reached the lane).
+fn report(
+    name: &str,
+    tally: &mut Tally,
+    wall: Duration,
+    log_rx: &mut mpsc::Receiver<turbofig::job_log::JobRecord>,
+) {
+    let mut queue = Vec::new();
+    let mut run = Vec::new();
+    while let Ok(rec) = log_rx.try_recv() {
+        queue.push(rec.queue_ms);
+        run.push(rec.run_ms);
+    }
+    let finish: Vec<u64> = {
+        let mut v: Vec<u64> = tally
+            .per_client
+            .values()
+            .map(|(_, at)| at.as_millis() as u64)
+            .collect();
+        v.sort_unstable();
+        v
+    };
+    println!(
+        "SCALE {name}: ok={} busy={} started_unknown={} not_started={} other={} wall_ms={} \
+         job_ms p50={} p95={} max={} queue_ms p50={} max={} run_ms p50={} max={} \
+         client_finish_ms first={} last={}",
+        tally.ok,
+        tally.busy,
+        tally.started_unknown,
+        tally.not_started,
+        tally.other.len(),
+        wall.as_millis(),
+        pct(&mut tally.job_ms, 0.5),
+        pct(&mut tally.job_ms, 0.95),
+        pct(&mut tally.job_ms, 1.0),
+        pct(&mut queue, 0.5),
+        pct(&mut queue, 1.0),
+        pct(&mut run, 0.5),
+        pct(&mut run, 1.0),
+        finish.first().copied().unwrap_or(0),
+        finish.last().copied().unwrap_or(0),
+    );
+}
+
+/// The checks that must hold for any scenario, before and after the queue.
+fn assert_sound(state: &Arc<turbofig::AppState>, tally: &Tally, files: &[String], jobs: usize) {
+    assert!(
+        tally.other.is_empty(),
+        "unexpected replies: {:?}",
+        tally.other
+    );
+    assert_eq!(
+        tally.wrong_token, 0,
+        "an ok reply carried another job's token"
+    );
+    assert_eq!(tally.gave_up, 0, "a job never got past busy or not_started");
+    let finished: usize = tally.per_client.values().map(|(n, _)| n).sum();
+    assert_eq!(
+        finished,
+        tally.per_client.len() * jobs,
+        "every job must end"
+    );
+    assert_eq!(state.pending_len(), 0, "no pending request may leak");
+    for f in files {
+        assert!(
+            state.list_connections().iter().any(|(_, fk, _)| fk == f),
+            "{f} must stay connected"
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn one_file_with_five_agents() {
+    let (port, state, mut log_rx) = start_stack(4).await;
+    let files = vec!["s1".to_owned()];
+    connect_fake_plugin(port, &state, &files[0]).await;
+    let (mut tally, wall) = drive(&state, &files, 5, 16).await;
+    report("1x5", &mut tally, wall, &mut log_rx);
+    assert_sound(&state, &tally, &files, 16);
+    // 80 jobs of 10 to 120 ms run one at a time in about 5 s; allow far more.
+    assert!(wall < Duration::from_secs(60), "wall {wall:?}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn twenty_files_with_four_agents_each() {
+    let (port, state, mut log_rx) = start_stack(4).await;
+    let files: Vec<String> = (0..20).map(|i| format!("f{i:02}")).collect();
+    for f in &files {
+        connect_fake_plugin(port, &state, f).await;
+    }
+    let (mut tally, wall) = drive(&state, &files, 4, 12).await;
+    report("20x4", &mut tally, wall, &mut log_rx);
+    assert_sound(&state, &tally, &files, 12);
+    // Files run in parallel: about 3 s of work per file; allow far more.
+    assert!(wall < Duration::from_secs(60), "wall {wall:?}");
+}

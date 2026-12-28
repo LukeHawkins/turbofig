@@ -1,14 +1,15 @@
 //! Shared daemon state: the connection registry, session pairing, and the
-//! pending-request map that ties a tool call to the plugin reply that
-//! resolves it.
+//! per-file lanes (`lane.rs`) whose pending-request maps tie a tool call to
+//! the plugin reply that resolves it.
 
 use crate::config::{bridge_dir_from_env, max_inflight_from_env, request_timeout_from_env};
+use crate::lane::{LaneCell, PendingEntry};
 use crate::token::random_token_hex;
 use serde_json::Value;
 use std::collections::HashMap;
 use std::sync::{
     atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
-    Arc, Mutex,
+    Arc, Mutex, RwLock,
 };
 use std::time::{Duration, Instant};
 use tokio::sync::{mpsc, oneshot};
@@ -80,7 +81,7 @@ fn random_counter_start() -> u64 {
 }
 
 /// Default hint, in milliseconds, given back on a `busy` admission rejection
-/// for a connection with the smallest possible queue depth. Scaled up by
+/// for a file with the smallest possible queue depth. Scaled up by
 /// queue depth (see `try_admit`) and capped at `MAX_RETRY_AFTER_MS`, so a
 /// caller retrying on the hint backs off further the busier the lane is,
 /// without ever asking it to wait an unreasonable amount of time.
@@ -88,46 +89,30 @@ const BASE_RETRY_AFTER_MS: u64 = 250;
 /// Longest `retryAfterMs` hint a `busy` rejection ever gives.
 const MAX_RETRY_AFTER_MS: u64 = 4_000;
 
-/// Per-connection admission-control lane for EXECUTE and SCREENSHOT jobs
-/// (see `try_admit`). STATUS and GET_SELECTION never touch this: they bypass
-/// admission control entirely, so a health check or a read never queues
-/// behind a saturated mutation lane.
-#[derive(Default)]
-struct Lane {
-    /// Jobs currently admitted (between `try_admit` succeeding and its
-    /// `AdmitGuard` dropping), i.e. actually out to the plugin and awaited.
-    in_flight: usize,
-    /// When the oldest still-admitted job in this lane was let through.
-    /// Cleared back to `None` once `in_flight` returns to zero.
-    oldest_admitted: Option<Instant>,
-    /// When a job in this lane last finished (success, error, or timeout).
-    last_completed: Option<Instant>,
-}
-
-/// Per-connection queue-health snapshot, the shape `named_connections_json`
+/// Per-file queue-health snapshot, the shape `named_connections_json`
 /// (and so `turbofig_status`, the bridge status op, and `/health`) reports
-/// for one connected file. See the field docs on `Lane` and on `pending` for
-/// what each number measures.
+/// for one connected file. See the field docs on `lane::Lane` for what each
+/// number measures.
 pub(crate) struct QueueStats {
     /// Requests of any kind (STATUS, EXECUTE, GET_SELECTION, SCREENSHOT)
     /// currently sent to the plugin and awaiting its RESULT.
     pub pending_jobs: usize,
-    /// EXECUTE/SCREENSHOT jobs currently admitted under this connection's
-    /// admission-control lane. Saturates at the daemon's `max_inflight`.
+    /// EXECUTE/SCREENSHOT jobs currently admitted on this file's lane.
+    /// Saturates at the daemon's `max_inflight`.
     pub in_flight: usize,
     /// Age, in milliseconds, of the oldest currently-pending request on this
-    /// connection. `None` when nothing is pending.
+    /// file. `None` when nothing is pending.
     pub oldest_pending_age_ms: Option<u64>,
-    /// Milliseconds since a job in this connection's admission lane last
-    /// completed. `None` when none ever has.
+    /// Milliseconds since an admitted job on this file last completed.
+    /// `None` when none ever has.
     pub last_job_completed_ago_ms: Option<u64>,
-    /// True when this connection's admission lane is at capacity: a new
-    /// EXECUTE/SCREENSHOT job would get `busy` right now.
+    /// True when this file's lane is at capacity: a new EXECUTE/SCREENSHOT
+    /// job would get `busy` right now.
     pub saturated: bool,
 }
 
-/// An error returned by `try_admit` when a connection's admission lane is
-/// already at capacity.
+/// An error returned by `try_admit` when a file's lane is already at
+/// capacity.
 #[derive(Debug)]
 pub(crate) struct BusyInfo {
     /// Jobs currently admitted on the lane that rejected this one.
@@ -137,26 +122,24 @@ pub(crate) struct BusyInfo {
 }
 
 /// RAII guard returned by `try_admit`. Releases this job's slot in its
-/// connection's admission lane on drop (including an early return or a
-/// panic unwind), so a call site never has to remember to release by hand on
-/// every exit path.
+/// file's lane on drop (including an early return or a panic unwind), so a
+/// call site never has to remember to release by hand on every exit path.
 pub(crate) struct AdmitGuard {
-    state: Arc<AppState>,
-    conn_id: u64,
+    lane: Option<Arc<LaneCell>>,
 }
 
 impl std::fmt::Debug for AdmitGuard {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("AdmitGuard")
-            .field("conn_id", &self.conn_id)
+            .field("lane", &self.lane.as_ref().map(|l| l.key.as_str()))
             .finish()
     }
 }
 
 impl Drop for AdmitGuard {
     fn drop(&mut self) {
-        let mut lanes = self.state.lanes.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(lane) = lanes.get_mut(&self.conn_id) {
+        if let Some(cell) = &self.lane {
+            let mut lane = cell.lock();
             lane.in_flight = lane.in_flight.saturating_sub(1);
             lane.last_completed = Some(Instant::now());
             if lane.in_flight == 0 {
@@ -166,7 +149,7 @@ impl Drop for AdmitGuard {
     }
 }
 
-/// Try to admit one EXECUTE/SCREENSHOT job onto `conn_id`'s lane.
+/// Try to admit one EXECUTE/SCREENSHOT job onto the lane of `conn_id`'s file.
 ///
 /// Returns an `AdmitGuard` holding the slot open until it drops, or a
 /// `BusyInfo` when the lane already holds `max_inflight` jobs. This is the
@@ -175,10 +158,14 @@ impl Drop for AdmitGuard {
 /// MCP tools, `POST /job`, and the filesystem bridge, so a caller on any of
 /// the three transports gets the same `busy` response under load. STATUS and
 /// GET_SELECTION never call this, by design: a health check or a read must
-/// never queue behind a saturated mutation lane.
+/// never queue behind a saturated mutation lane. A connection that is
+/// already gone is admitted with no lane: its job then fails as
+/// "not connected" without ever reaching a plugin.
 pub(crate) fn try_admit(state: &Arc<AppState>, conn_id: u64) -> Result<AdmitGuard, BusyInfo> {
-    let mut lanes = state.lanes.lock().unwrap_or_else(|e| e.into_inner());
-    let lane = lanes.entry(conn_id).or_default();
+    let Some(cell) = state.lane_of(conn_id) else {
+        return Ok(AdmitGuard { lane: None });
+    };
+    let mut lane = cell.lock();
     if lane.in_flight >= state.max_inflight {
         let queue_depth = lane.in_flight;
         let retry_after_ms = (BASE_RETRY_AFTER_MS * queue_depth as u64).min(MAX_RETRY_AFTER_MS);
@@ -191,11 +178,8 @@ pub(crate) fn try_admit(state: &Arc<AppState>, conn_id: u64) -> Result<AdmitGuar
     if lane.oldest_admitted.is_none() {
         lane.oldest_admitted = Some(Instant::now());
     }
-    drop(lanes);
-    Ok(AdmitGuard {
-        state: state.clone(),
-        conn_id,
-    })
+    drop(lane);
+    Ok(AdmitGuard { lane: Some(cell) })
 }
 
 /// An active plugin connection.
@@ -209,6 +193,9 @@ pub struct PluginConn {
     /// sent it. Used only to flag a version mismatch in status output; see
     /// `version_mismatch_warning`.
     pub plugin_version: String,
+    /// The lane this connection's requests live in: its file's shared lane
+    /// once FILE_INFO named the file, else a private lane of its own.
+    pub(crate) lane: Arc<LaneCell>,
 }
 
 /// Shared daemon state passed to the MCP HTTP server, the WS server, and the bridge.
@@ -232,15 +219,6 @@ pub struct AppState {
     /// MCP session -> (file_key, last-touched) pairing recorded by resolve_route.
     /// Pruned by age (SESSION_TTL) and by count (SESSION_CAP) on insert.
     sessions: Mutex<HashMap<String, (String, Instant)>>,
-    /// Pending tool-call requests waiting for a RESULT frame from the plugin.
-    /// The conn_id lets one file closing cancel only its own in-flight
-    /// requests, and lets `resolve` refuse a RESULT whose connection does not
-    /// own the pending entry. `registered_at` feeds `oldestPendingAgeMs` in
-    /// status output. `started` is set by `mark_started` when the plugin's
-    /// STARTED frame for this request id arrives, and is read by
-    /// `plugin_call::call_plugin` after a timeout or disconnect to tell a
-    /// caller "did not start, safe to retry" from "started, may have run".
-    pending: Mutex<HashMap<u64, PendingEntry>>,
     /// Monotonically increasing request-ID counter, started at a random value.
     counter: AtomicU64,
     /// How long to wait for a plugin reply before returning a timeout response.
@@ -306,10 +284,13 @@ pub struct AppState {
     token_restore_last_error: Mutex<Option<String>>,
     /// Set once the home folder is gone: the token restore stops for good.
     token_restore_gave_up: std::sync::atomic::AtomicBool,
-    /// Per-connection EXECUTE/SCREENSHOT admission-control lanes. See `Lane`
-    /// and `try_admit`.
-    lanes: Mutex<HashMap<u64, Lane>>,
-    /// Admission-control cap per connection, read once at construction from
+    /// The per-file lanes, keyed by `fileKey` (`lane.rs`). Each lane holds
+    /// the pending requests of its file (a request waiting for a RESULT
+    /// frame, tagged with the connection it was sent on) and its admission
+    /// counters. Read-locked for one hash lookup per job; write-locked only
+    /// when a file's first connection names it or its last one closes.
+    lanes: RwLock<HashMap<String, Arc<LaneCell>>>,
+    /// Admission-control cap per file, read once at construction from
     /// `TURBOFIG_MAX_INFLIGHT` (see `config::max_inflight_from_env`).
     max_inflight: usize,
     /// When any plugin connection last closed, regardless of which file. Used
@@ -317,14 +298,6 @@ pub struct AppState {
     /// connected" reply, so a caller can tell "never connected" from
     /// "disconnected a moment ago" after a Figma restart.
     last_disconnect: Mutex<Option<Instant>>,
-}
-
-/// One pending request awaiting a plugin reply. See `AppState::pending`.
-struct PendingEntry {
-    conn_id: u64,
-    registered_at: Instant,
-    started: Arc<AtomicBool>,
-    tx: oneshot::Sender<Value>,
 }
 
 /// RAII guard returned by `AppState::begin_job`. Increments the shared job
@@ -358,7 +331,6 @@ impl AppState {
             connections: Mutex::new(HashMap::new()),
             conn_counter: AtomicU64::new(1),
             sessions: Mutex::new(HashMap::new()),
-            pending: Mutex::new(HashMap::new()),
             counter: AtomicU64::new(random_counter_start()),
             request_timeout: timeout,
             screenshot_dir,
@@ -374,7 +346,7 @@ impl AppState {
             job_log: None,
             token_restore_last_error: Mutex::new(None),
             token_restore_gave_up: std::sync::atomic::AtomicBool::new(false),
-            lanes: Mutex::new(HashMap::new()),
+            lanes: RwLock::new(HashMap::new()),
             max_inflight,
             last_disconnect: Mutex::new(None),
         }
@@ -619,6 +591,8 @@ impl AppState {
         // Recover the guard when a previous holder panicked. The map is still
         // usable. A poisoned mutex must not cascade into routing failures for
         // all connected files.
+        let lane = LaneCell::new(String::new());
+        lane.lock().add_conn(conn_id, tx.clone());
         let mut guard = self.connections.lock().unwrap_or_else(|e| e.into_inner());
         guard.insert(
             conn_id,
@@ -627,9 +601,64 @@ impl AppState {
                 name: String::new(),
                 tx,
                 plugin_version: String::new(),
+                lane,
             },
         );
         conn_id
+    }
+
+    /// The lane of `conn_id`, or `None` when the connection is gone.
+    pub(crate) fn lane_of(&self, conn_id: u64) -> Option<Arc<LaneCell>> {
+        self.connections
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&conn_id)
+            .map(|c| c.lane.clone())
+    }
+
+    /// The shared lane of `file_key`, creating it when the file has none
+    /// (or only a closed one). Takes the `lanes` write lock: call it only
+    /// when a connection names its file.
+    fn lane_for_key(&self, file_key: &str) -> Arc<LaneCell> {
+        let mut lanes = self.lanes.write().unwrap_or_else(|e| e.into_inner());
+        if let Some(cell) = lanes.get(file_key) {
+            if !cell.lock().closed {
+                return cell.clone();
+            }
+        }
+        let cell = LaneCell::new(file_key.to_owned());
+        lanes.insert(file_key.to_owned(), cell.clone());
+        cell
+    }
+
+    /// Takes `conn_id` out of `cell`. A named lane left with no connection
+    /// is closed and removed from `lanes`. Returns the pending entries
+    /// `conn_id` owned when `keep_pending` is set; drops them otherwise.
+    fn detach_from_lane(
+        &self,
+        cell: &Arc<LaneCell>,
+        conn_id: u64,
+        keep_pending: bool,
+    ) -> Vec<(u64, PendingEntry)> {
+        let mut lane = cell.lock();
+        let moved = if keep_pending {
+            lane.take_pending_of(conn_id)
+        } else {
+            Vec::new()
+        };
+        lane.remove_conn(conn_id);
+        let empty = lane.conns.is_empty();
+        if empty {
+            lane.closed = true;
+        }
+        drop(lane);
+        if empty && !cell.key.is_empty() {
+            let mut lanes = self.lanes.write().unwrap_or_else(|e| e.into_inner());
+            if lanes.get(&cell.key).is_some_and(|c| Arc::ptr_eq(c, cell)) {
+                lanes.remove(&cell.key);
+            }
+        }
+        moved
     }
 
     /// Update the file_key and name for an existing connection.
@@ -673,6 +702,20 @@ impl AppState {
                     Ordering::Relaxed,
                     Ordering::Relaxed,
                 );
+            }
+            if conn.file_key != file_key {
+                // The connection joins its file's lane (a private one while
+                // the key is empty). Its pending requests move with it.
+                let new_lane = if file_key.is_empty() {
+                    LaneCell::new(String::new())
+                } else {
+                    self.lane_for_key(&file_key)
+                };
+                let old_lane = std::mem::replace(&mut conn.lane, new_lane.clone());
+                let moved = self.detach_from_lane(&old_lane, conn_id, true);
+                let mut lane = new_lane.lock();
+                lane.add_conn(conn_id, conn.tx.clone());
+                lane.pending.extend(moved);
             }
             conn.file_key = file_key;
             conn.name = name;
@@ -766,18 +809,19 @@ impl AppState {
     }
 
     /// Remove a connection from the registry. Call this when the socket closes.
-    /// Also drops the connection's admission-control lane (`lanes`), so a
-    /// closed connection's slot never lingers for a conn_id that can never
-    /// be admitted against again, and records `last_disconnect` for
+    /// Also drops the connection's pending requests (their callers see a
+    /// disconnect) and takes it out of its file's lane; a lane left with no
+    /// connection is closed and removed. Records `last_disconnect` for
     /// `turbofig_status`'s "no plugin connected" reason text.
     pub(crate) fn remove_connection(&self, conn_id: u64) {
         let mut guard = self.connections.lock().unwrap_or_else(|e| e.into_inner());
-        guard.remove(&conn_id);
+        // The registry lock is held while the lane is updated, so a racing
+        // `register_pending_if_connected` either sees the connection gone or
+        // has already registered an entry that this removal then drops.
+        if let Some(conn) = guard.remove(&conn_id) {
+            self.detach_from_lane(&conn.lane, conn_id, false);
+        }
         drop(guard);
-        self.lanes
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(&conn_id);
         *self
             .last_disconnect
             .lock()
@@ -900,28 +944,24 @@ impl AppState {
             .collect()
     }
 
-    /// Build the queue-health snapshot for one connection. See `QueueStats`.
+    /// Build the queue-health snapshot for `conn_id`'s file. See `QueueStats`.
     pub(crate) fn queue_stats(&self, conn_id: u64) -> QueueStats {
         let now = Instant::now();
-        let pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
-        let mut pending_jobs = 0usize;
-        let mut oldest: Option<Instant> = None;
-        for entry in pending.values() {
-            if entry.conn_id == conn_id {
-                pending_jobs += 1;
-                oldest = Some(match oldest {
-                    Some(o) if o <= entry.registered_at => o,
-                    _ => entry.registered_at,
-                });
-            }
-        }
-        drop(pending);
-
-        let lanes = self.lanes.lock().unwrap_or_else(|e| e.into_inner());
-        let lane = lanes.get(&conn_id);
-        let in_flight = lane.map(|l| l.in_flight).unwrap_or(0);
-        let last_completed = lane.and_then(|l| l.last_completed);
-        drop(lanes);
+        let Some(cell) = self.lane_of(conn_id) else {
+            return QueueStats {
+                pending_jobs: 0,
+                in_flight: 0,
+                oldest_pending_age_ms: None,
+                last_job_completed_ago_ms: None,
+                saturated: false,
+            };
+        };
+        let lane = cell.lock();
+        let pending_jobs = lane.pending.len();
+        let oldest = lane.pending.values().map(|e| e.registered_at).min();
+        let in_flight = lane.in_flight;
+        let last_completed = lane.last_completed;
+        drop(lane);
 
         QueueStats {
             pending_jobs,
@@ -1003,14 +1043,17 @@ impl AppState {
         conn_id: u64,
     ) -> Option<(u64, oneshot::Receiver<Value>, Arc<AtomicBool>)> {
         let connections = self.connections.lock().unwrap_or_else(|e| e.into_inner());
-        if !connections.contains_key(&conn_id) {
+        let conn = connections.get(&conn_id)?;
+        let mut lane = conn.lane.lock();
+        // A lane being removed takes no new request (checked under its own
+        // mutex), so a caller racing the close never strands an entry.
+        if lane.closed {
             return None;
         }
         let id = self.counter.fetch_add(1, Ordering::Relaxed);
         let (tx, rx) = oneshot::channel();
         let started = Arc::new(AtomicBool::new(false));
-        let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
-        pending.insert(
+        lane.pending.insert(
             id,
             PendingEntry {
                 conn_id,
@@ -1027,10 +1070,14 @@ impl AppState {
     /// when `conn_id` matches the connection the request was registered
     /// against, for the same forgery reason `resolve` checks it: a STARTED
     /// claiming an id owned by a different connection is ignored. A no-op
-    /// for an unknown or already-resolved id.
+    /// for an unknown or already-resolved id. Only the frame's own lane is
+    /// searched.
     pub(crate) fn mark_started(&self, id: u64, conn_id: u64) {
-        let guard = self.pending.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(entry) = guard.get(&id) {
+        let Some(cell) = self.lane_of(conn_id) else {
+            return;
+        };
+        let lane = cell.lock();
+        if let Some(entry) = lane.pending.get(&id) {
             if entry.conn_id == conn_id {
                 entry.started.store(true, Ordering::SeqCst);
             }
@@ -1044,10 +1091,14 @@ impl AppState {
     /// connection is dropped silently: without this check, any connection
     /// (including a null-origin WebSocket from an untrusted web page) could
     /// guess or brute-force a live request id and forge its result.
-    /// Silently ignores unknown request IDs.
+    /// Silently ignores unknown request IDs. Only the frame's own lane is
+    /// searched, so a frame never touches another file's requests.
     pub(crate) fn resolve(&self, id: u64, conn_id: u64, value: Value) {
-        let mut guard = self.pending.lock().unwrap_or_else(|e| e.into_inner());
-        if let std::collections::hash_map::Entry::Occupied(entry) = guard.entry(id) {
+        let Some(cell) = self.lane_of(conn_id) else {
+            return;
+        };
+        let mut lane = cell.lock();
+        if let std::collections::hash_map::Entry::Occupied(entry) = lane.pending.entry(id) {
             if entry.get().conn_id == conn_id {
                 let entry = entry.remove();
                 let _ = entry.tx.send(value);
@@ -1057,20 +1108,29 @@ impl AppState {
         }
     }
 
-    /// Remove and drop the oneshot sender for `id`.
+    /// Remove and drop the oneshot sender for `id`, registered on `conn_id`.
     /// Call this when a request times out to prevent a pending-map leak.
-    /// Silently ignores unknown IDs.
-    pub(crate) fn cancel_pending(&self, id: u64) {
-        let mut guard = self.pending.lock().unwrap_or_else(|e| e.into_inner());
-        guard.remove(&id);
+    /// Silently ignores unknown IDs and a connection that is already gone
+    /// (its entries went with it).
+    pub(crate) fn cancel_pending(&self, conn_id: u64, id: u64) {
+        // The registry lock stays held so the entry cannot move lanes (a
+        // FILE_INFO that renames the file) between the lookup and the removal.
+        let connections = self.connections.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(conn) = connections.get(&conn_id) {
+            conn.lane.lock().pending.remove(&id);
+        }
     }
 
     /// Drop every pending sender whose conn_id matches.
     /// Call this when a socket closes so only that file's in-flight requests fail.
-    /// Other files' pending requests are not affected.
+    /// Other files' pending requests are not affected. `remove_connection`
+    /// already does this for a closed connection.
     pub(crate) fn cancel_pending_for_conn(&self, conn_id: u64) {
-        let mut guard = self.pending.lock().unwrap_or_else(|e| e.into_inner());
-        guard.retain(|_, entry| entry.conn_id != conn_id);
+        if let Some(cell) = self.lane_of(conn_id) {
+            cell.lock()
+                .pending
+                .retain(|_, entry| entry.conn_id != conn_id);
+        }
     }
 
     /// Number of currently pending requests. Lets a test observe that a
@@ -1080,7 +1140,17 @@ impl AppState {
     /// `cfg(test)`-gated) so an integration test in `daemon/tests/` can poll
     /// it too, not only a unit test compiled inside this crate.
     pub fn pending_len(&self) -> usize {
-        self.pending.lock().unwrap_or_else(|e| e.into_inner()).len()
+        let lanes: Vec<Arc<LaneCell>> = {
+            let connections = self.connections.lock().unwrap_or_else(|e| e.into_inner());
+            let mut v: Vec<Arc<LaneCell>> = Vec::new();
+            for conn in connections.values() {
+                if !v.iter().any(|l| Arc::ptr_eq(l, &conn.lane)) {
+                    v.push(conn.lane.clone());
+                }
+            }
+            v
+        };
+        lanes.iter().map(|l| l.lock().pending.len()).sum()
     }
 }
 
@@ -1557,61 +1627,140 @@ mod tests {
         assert_eq!(state.session_lookup("s-new"), Some("fk".to_owned()));
     }
 
-    #[test]
-    fn try_admit_allows_up_to_max_inflight_then_rejects_as_busy() {
+    /// A state with `max_inflight` and one named connection per key.
+    fn admission_state(max_inflight: usize, keys: &[&str]) -> (Arc<AppState>, Vec<u64>) {
         let state = Arc::new(AppState::with_timeout_and_max_inflight(
             Duration::from_millis(100),
-            2,
+            max_inflight,
         ));
-        let g1 = try_admit(&state, 1).expect("first admit must succeed");
-        let g2 = try_admit(&state, 1).expect("second admit must succeed");
-        let busy = try_admit(&state, 1).expect_err("third admit on the same lane must be busy");
+        let ids = keys
+            .iter()
+            .map(|k| {
+                let (tx, _rx) = mpsc::unbounded_channel::<String>();
+                let id = state.add_connection(tx);
+                state.set_connection_info(id, (*k).to_owned(), (*k).to_owned());
+                id
+            })
+            .collect();
+        (state, ids)
+    }
+
+    #[test]
+    fn try_admit_allows_up_to_max_inflight_then_rejects_as_busy() {
+        let (state, ids) = admission_state(2, &["fk1"]);
+        let g1 = try_admit(&state, ids[0]).expect("first admit must succeed");
+        let g2 = try_admit(&state, ids[0]).expect("second admit must succeed");
+        let busy =
+            try_admit(&state, ids[0]).expect_err("third admit on the same lane must be busy");
         assert_eq!(busy.queue_depth, 2);
         assert!(busy.retry_after_ms > 0);
         drop(g1);
-        let g3 = try_admit(&state, 1).expect("a released slot must be admittable again");
+        let g3 = try_admit(&state, ids[0]).expect("a released slot must be admittable again");
         drop(g2);
         drop(g3);
     }
 
     #[test]
-    fn try_admit_tracks_each_connection_independently() {
-        let state = Arc::new(AppState::with_timeout_and_max_inflight(
-            Duration::from_millis(100),
-            1,
-        ));
-        let _g1 = try_admit(&state, 1).expect("conn 1 admits");
-        let _g2 = try_admit(&state, 2).expect("conn 2's lane is independent of conn 1's");
+    fn try_admit_tracks_each_file_independently() {
+        let (state, ids) = admission_state(1, &["fk1", "fk2"]);
+        let _g1 = try_admit(&state, ids[0]).expect("file 1 admits");
+        let _g2 = try_admit(&state, ids[1]).expect("file 2's lane is independent of file 1's");
+    }
+
+    #[test]
+    fn two_windows_on_one_file_share_one_lane() {
+        let (state, ids) = admission_state(1, &["dup", "dup"]);
+        let _g1 = try_admit(&state, ids[0]).expect("first window admits");
+        assert!(
+            try_admit(&state, ids[1]).is_err(),
+            "the second window's job counts against the same file lane"
+        );
     }
 
     #[test]
     fn admit_guard_drop_releases_the_slot_and_records_last_completed() {
-        let state = Arc::new(AppState::with_timeout_and_max_inflight(
-            Duration::from_millis(100),
-            1,
-        ));
-        let stats_before = state.queue_stats(1);
+        let (state, ids) = admission_state(1, &["fk1"]);
+        let stats_before = state.queue_stats(ids[0]);
         assert_eq!(stats_before.in_flight, 0);
         assert!(stats_before.last_job_completed_ago_ms.is_none());
 
-        let guard = try_admit(&state, 1).expect("admit must succeed");
-        assert_eq!(state.queue_stats(1).in_flight, 1);
+        let guard = try_admit(&state, ids[0]).expect("admit must succeed");
+        assert_eq!(state.queue_stats(ids[0]).in_flight, 1);
         drop(guard);
 
-        let stats_after = state.queue_stats(1);
+        let stats_after = state.queue_stats(ids[0]);
         assert_eq!(stats_after.in_flight, 0);
         assert!(stats_after.last_job_completed_ago_ms.is_some());
     }
 
     #[test]
     fn queue_stats_saturated_matches_the_configured_max_inflight() {
-        let state = Arc::new(AppState::with_timeout_and_max_inflight(
-            Duration::from_millis(100),
-            1,
-        ));
-        assert!(!state.queue_stats(1).saturated);
-        let _guard = try_admit(&state, 1).expect("admit must succeed");
-        assert!(state.queue_stats(1).saturated);
+        let (state, ids) = admission_state(1, &["fk1"]);
+        assert!(!state.queue_stats(ids[0]).saturated);
+        let _guard = try_admit(&state, ids[0]).expect("admit must succeed");
+        assert!(state.queue_stats(ids[0]).saturated);
+    }
+
+    #[tokio::test]
+    async fn resolve_and_mark_started_only_touch_the_frame_owners_lane() {
+        // Two files, one request each. A frame from file 2's connection
+        // that names file 1's request id is ignored: it searches only its
+        // own lane.
+        let (state, ids) = admission_state(4, &["fk1", "fk2"]);
+        let (id1, mut rx1, started1) = state.register_pending_if_connected(ids[0]).unwrap();
+        state.mark_started(id1, ids[1]);
+        state.resolve(id1, ids[1], json!({"forged": true}));
+        assert!(!started1.load(Ordering::SeqCst));
+        assert!(rx1.try_recv().is_err());
+        state.resolve(id1, ids[0], json!({"ok": true}));
+        assert_eq!(rx1.try_recv().unwrap()["ok"], json!(true));
+    }
+
+    #[tokio::test]
+    async fn a_pending_request_moves_with_its_connection_when_file_info_names_the_file() {
+        let state = AppState::with_timeout(Duration::from_millis(100));
+        let (tx, _rx) = mpsc::unbounded_channel::<String>();
+        let conn = state.add_connection(tx);
+        let (id, mut rx, _) = state.register_pending_if_connected(conn).unwrap();
+        state.set_connection_info(conn, "fk1".to_owned(), "F".to_owned());
+        assert_eq!(state.pending_len(), 1);
+        state.resolve(id, conn, json!({"ok": true}));
+        assert_eq!(rx.try_recv().unwrap()["ok"], json!(true));
+        assert_eq!(state.pending_len(), 0);
+    }
+
+    #[tokio::test]
+    async fn closing_the_last_connection_closes_the_lane_and_drops_its_requests() {
+        let (state, ids) = admission_state(4, &["fk1"]);
+        let lane = state.lane_of(ids[0]).unwrap();
+        let (_id, rx, _) = state.register_pending_if_connected(ids[0]).unwrap();
+        state.remove_connection(ids[0]);
+        assert!(rx.await.is_err(), "the caller sees a disconnect");
+        assert!(lane.lock().closed);
+        assert!(state.lanes.read().unwrap().get("fk1").is_none());
+        // A new window on the same file gets a fresh, open lane.
+        let (tx, _rx) = mpsc::unbounded_channel::<String>();
+        let conn = state.add_connection(tx);
+        state.set_connection_info(conn, "fk1".to_owned(), "F".to_owned());
+        assert!(!state.lane_of(conn).unwrap().lock().closed);
+        assert!(state.register_pending_if_connected(conn).is_some());
+    }
+
+    #[tokio::test]
+    async fn closing_one_of_two_windows_keeps_the_shared_lane_open() {
+        let (state, ids) = admission_state(4, &["dup", "dup"]);
+        let (id, mut rx, _) = state.register_pending_if_connected(ids[1]).unwrap();
+        state.remove_connection(ids[0]);
+        state.resolve(id, ids[1], json!({"ok": true}));
+        assert_eq!(rx.try_recv().unwrap()["ok"], json!(true));
+        assert!(!state.lane_of(ids[1]).unwrap().lock().closed);
+    }
+
+    #[test]
+    fn a_closed_lane_takes_no_new_request() {
+        let (state, ids) = admission_state(4, &["fk1"]);
+        state.lane_of(ids[0]).unwrap().lock().closed = true;
+        assert!(state.register_pending_if_connected(ids[0]).is_none());
     }
 
     #[tokio::test]
