@@ -8,6 +8,7 @@ mod budget;
 mod execute;
 mod screenshot;
 mod selection;
+mod span;
 mod status;
 
 use std::time::Duration;

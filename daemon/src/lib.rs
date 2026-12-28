@@ -25,6 +25,7 @@ pub mod app_bundle;
 pub mod cli;
 pub mod daemon_client;
 pub mod first_run;
+pub mod job_log;
 pub mod js_cmd;
 pub mod launchd;
 #[cfg(target_os = "macos")]

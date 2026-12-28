@@ -1,6 +1,7 @@
 //! `turbofig_get_selection`: return the current Figma selection, shaped.
 
 use crate::ops::budget::{read_budget_warning, with_warning};
+use crate::ops::span::JobSpan;
 use crate::ops::CallCtx;
 use crate::plugin_call::{
     call_plugin, idempotency_error_json, plugin_disconnected_json, CallOutcome,
@@ -35,12 +36,14 @@ pub async fn run_get_selection(
     fields: Option<&[String]>,
     depth: Option<u32>,
 ) -> Value {
+    let entered = std::time::Instant::now();
     let session_id = ctx.session_id;
-    let (conn_id, tx, _, _) = match resolve_route_graced(state, session_id, file_key).await {
+    let (conn_id, tx, fk, _) = match resolve_route_graced(state, session_id, file_key).await {
         Ok(r) => r,
         Err(e) => return route_error_to_json(e),
     };
 
+    let mut span = JobSpan::start(state, "get_selection", &fk, ctx.client, entered, 0);
     let timeout_ms = state.request_timeout.as_millis().min(u128::from(u64::MAX)) as u64;
     let mut request = json!({
         "type": "GET_SELECTION",
@@ -54,9 +57,11 @@ pub async fn run_get_selection(
         request["depth"] = json!(d.min(5));
     }
 
-    let (_, outcome) = call_plugin(state, conn_id, &tx, request, state.request_timeout).await;
+    span.sent();
+    let (id, outcome) = call_plugin(state, conn_id, &tx, request, state.request_timeout).await;
+    span.set_id(id);
 
-    match outcome {
+    let reply = match outcome {
         CallOutcome::Reply(reply) => {
             if reply.get("ok").and_then(|v| v.as_bool()).unwrap_or(false) {
                 let selection = reply
@@ -66,6 +71,7 @@ pub async fn run_get_selection(
                 let len = serde_json::to_string(&selection)
                     .map(|s| s.len())
                     .unwrap_or(0);
+                span.set_out(len);
                 let resp = json!({"ok": true, "selection": selection});
                 with_warning(resp, read_budget_warning(len))
             } else {
@@ -85,5 +91,7 @@ pub async fn run_get_selection(
         CallOutcome::Disconnected(started) => idempotency_error_json(started),
         CallOutcome::NotConnected => plugin_disconnected_json(),
         CallOutcome::TimedOut(started) => idempotency_error_json(started),
-    }
+    };
+    span.finish(&reply);
+    reply
 }

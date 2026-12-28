@@ -2,6 +2,11 @@
 
 - **No tf icon in the menu bar?** Run `turbofig status`, then `turbofig`
   again.
+- **A job was slow or failed, and I want to know why.** Read
+  `~/.turbofig/jobs.log`. It has one JSON line per plugin job: `queueMs` (wait
+  before the send), `runMs`, `code` and the byte counts. It holds no code and
+  no file names. It rotates at 10 MiB to `jobs.log.1`. Set
+  `TURBOFIG_JOB_LOG=0` to turn it off.
 - **The plugin panel shows disconnected, or says it is waiting.** Run
   `turbofig start`. Run `turbofig status` first to check the daemon is
   actually down.

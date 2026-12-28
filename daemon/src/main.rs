@@ -1563,7 +1563,11 @@ async fn run_daemon() {
         }
     }
 
-    let state = Arc::new(AppState::new_with_token(token, &bridge_dir));
+    let mut state = AppState::new_with_token(token, &bridge_dir);
+    if let Some(tx) = turbofig::job_log::start(&bridge_dir) {
+        state.set_job_log(tx);
+    }
+    let state = Arc::new(state);
 
     let mcp_state = state.clone();
     let mcp_handle = tokio::spawn(async move {

@@ -57,6 +57,7 @@ The daemon is always-on. A launchd service starts it at login and `KeepAlive` re
 | `main.rs` | The `turbofig` binary: dispatches `Cli::command` to `cmd_run` (bare), `run_daemon` (`serve`), `cmd_start`, `cmd_stop`, `cmd_status`, `cmd_autostart`, `cmd_uninstall`, `cmd_mcp`; starts the upgrade watcher |
 | `config.rs` | Env-driven settings: ports, request timeout, bridge dir |
 | `state.rs` | `AppState`, the connection registry, session pairing, the pending-request map, `begin_job`/`JobGuard` (whole-call job counting), `mark_plugin_seen` |
+| `job_log.rs` | The per-job log `<home>/jobs.log`: `JobRecord`, the bounded `JobLogTx` (`try_send`, never blocks), the writer task, one-generation rotation at 10 MiB. `ops/span.rs` (`JobSpan`) times each plugin job and emits its record |
 | `routing.rs` | `RouteError`, `resolve_route` |
 | `plugin_call.rs` | The one register/send/await/timeout/cancel path all four ops share, plus the pending-cleanup drop guard |
 | `ops/` | `status.rs`, `execute.rs`, `selection.rs`, `screenshot.rs` (the four `run_*` routines), `budget.rs` (context-firewall size warnings) |
@@ -371,7 +372,7 @@ come from `clap`.
   bridge inbox/outbox) is left in place and the command says so. With
   `--purge`, `cli::purge_home` deletes only the known entries turbofig
   itself writes (`token`, `figma-plugin/`, `inbox/`, `outbox/`,
-  `daemon.log`, `daemon.log.1`, `plugin-seen`), then removes `<home>` itself only if that leaves it
+  `daemon.log`, `daemon.log.1`, `jobs.log`, `jobs.log.1`, `plugin-seen`), then removes `<home>` itself only if that leaves it
   empty: `<home>` is `TURBOFIG_BRIDGE_DIR`-controlled and can be a shared
   folder or `$HOME`, so `--purge` must never `remove_dir_all` the whole
   thing. A missing plist or a missing `<home>` is not an error: uninstall
@@ -735,6 +736,20 @@ name the real inbox/outbox paths even under a custom
 `TURBOFIG_BRIDGE_DIR`, falling back to `~/.turbofig` before the first
 `WELCOME` arrives or against an older daemon that never sent it.
 
+## Per-job log
+
+`<home>/jobs.log` (mode 0600, beside `daemon.log`) holds one JSON line per finished plugin job: `execute`, `screenshot` and `get_selection`. `status` and `files` are not logged. A job with no route, or one refused with `busy`, never reached the plugin and is not logged.
+
+```json
+{"ts":1767000000123,"op":"execute","file":"AbC123","client":"job:7f3a","id":812345,"queueMs":0,"runMs":412,"code":"ok","inBytes":1840,"outBytes":96,"imgBytes":0}
+```
+
+- `ts` is Unix ms at the reply. `file` is the `fileKey`. `client` is `mcp:<mcp-session-id>` for HTTP MCP and `job:<X-Turbofig-Session>` for `POST /job`; it is left out for a file-bridge job. `queueMs` runs from op entry to the send. `runMs` runs from the send to the reply. `code` is `ok`, the reply's `code`, `error`, or `cancelled` (the caller's future was dropped before a reply). Byte counts: `inBytes` is the code length, `outBytes` the result length, `imgBytes` the decoded PNG size.
+- The log never holds code text, results or Figma file names. Labels and codes are cut to 64 characters.
+- Off the request path. `ops::span::JobSpan` calls `JobLogTx::record`, one `try_send` into a bounded channel of 4096 records: no await, no lock. A full channel drops the record and counts it. A writer task (`job_log::run_writer`) batches lines, flushes every 1 s or every 64 lines on the blocking pool, and writes `{"dropped":N}` when it catches up. With the log off (`TURBOFIG_JOB_LOG=0`) a span allocates nothing.
+- Rotation: at start and after each write, a file over 10 MiB is renamed to `jobs.log.1` (one generation; `spawn::rotate_file_if_oversize`, shared with `daemon.log`). The file opens with `O_NOFOLLOW` and `secure_fs::check_existing`, so a symlink or a foreign-owned file turns the log off with one line in `daemon.log`.
+- The writer is not one of the 3 supervised servers. A write failure logs one line to `daemon.log` and ends the writer; jobs keep running. Up to 1 s of buffered lines is lost on a crash or an in-place restart.
+
 ## Environment variables
 
 | Variable | Default | Purpose |
@@ -744,6 +759,7 @@ name the real inbox/outbox paths even under a custom
 | `TURBOFIG_REQUEST_TIMEOUT_MS` | 30000 | Wait for a plugin reply before returning a timeout result. Clamped to 600000 (10 min); a larger value is logged and clamped, since it would otherwise overflow a JS `setTimeout` on the plugin side. The default run budget: one `execute` or `screenshot` call may set its own with `timeoutMs` (MCP param, `POST /job`, bridge job) or `turbofig js --timeout <seconds>` (1 to 600), clamped 1000 to 600000 ms. `turbofig js` waits that budget + 1 s grace + 5 s margin |
 | `TURBOFIG_MAX_INFLIGHT` | 4 | Per-connection admission-control cap for `EXECUTE`/`SCREENSHOT` jobs (clamped 1-32). A job beyond the cap gets an immediate `busy` error instead of queueing; see `state::try_admit` |
 | `TURBOFIG_BRIDGE_DIR` | `~/.turbofig` | File bridge inbox and outbox root |
+| `TURBOFIG_JOB_LOG` | on | Set to `0` to turn off the per-job log `<home>/jobs.log` (see "Per-job log") |
 | `TURBOFIG_SUPERVISED` | unset | Set by the launchd plist `turbofig autostart on` writes; marks the launchd-supervised daemon: `/control restart` and a failed in-place `exec` exit 75 so launchd restarts it |
 | `TURBOFIG_REEXEC_FROM`, `TURBOFIG_INHERITED_LOCK_FD` | unset | Internal. The old image sets them for the new one in an in-place upgrade restart: the build id it ran as (the loop guard) and the fd number of the open `daemon.lock` that holds the folder lock. `main` removes both at start. Never set them by hand |
 | `TURBOFIG_LAUNCH_AGENTS_DIR` | `~/Library/LaunchAgents` | Overrides where `autostart`/`uninstall` read and write the plist; a test seam, not meant for normal use |

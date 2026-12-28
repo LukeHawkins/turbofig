@@ -197,10 +197,11 @@ impl TurbofigHandler {
     ) -> Result<CallToolResult, McpError> {
         let _job = self.state.begin_job();
         let session_id = session_id_from_parts(&parts);
+        let client = client_label(&self.state, "mcp", session_id);
         let ctx = CallCtx {
             session_id,
+            client: client.as_deref(),
             timeout: timeout_ms.map(Duration::from_millis),
-            ..Default::default()
         };
         let value = run_execute(&self.state, &ctx, file_key.as_deref(), &code).await;
         Ok(call_tool_result(value))
@@ -223,8 +224,11 @@ impl TurbofigHandler {
         Extension(parts): Extension<http::request::Parts>,
     ) -> Result<CallToolResult, McpError> {
         let _job = self.state.begin_job();
+        let session_id = session_id_from_parts(&parts);
+        let client = client_label(&self.state, "mcp", session_id);
         let ctx = CallCtx {
-            session_id: session_id_from_parts(&parts),
+            session_id,
+            client: client.as_deref(),
             ..Default::default()
         };
         let value = run_get_selection(
@@ -257,10 +261,12 @@ impl TurbofigHandler {
         Extension(parts): Extension<http::request::Parts>,
     ) -> Result<CallToolResult, McpError> {
         let _job = self.state.begin_job();
+        let session_id = session_id_from_parts(&parts);
+        let client = client_label(&self.state, "mcp", session_id);
         let ctx = CallCtx {
-            session_id: session_id_from_parts(&parts),
+            session_id,
+            client: client.as_deref(),
             timeout: timeout_ms.map(Duration::from_millis),
-            ..Default::default()
         };
         let value = run_screenshot(
             &self.state,
@@ -599,9 +605,22 @@ async fn job_handler(
         }
     };
     let session_id = job_session_id(&headers).map(stdio_session_key);
+    let client = client_label(&state, "job", job_session_id(&headers));
+    let ctx = CallCtx {
+        session_id: session_id.as_deref(),
+        client: client.as_deref(),
+        ..Default::default()
+    };
     let output_dir = state.screenshot_dir();
-    let value = process_job(job, &state, session_id.as_deref(), output_dir.as_deref()).await;
+    let value = process_job(job, &state, ctx, output_dir.as_deref()).await;
     (axum::http::StatusCode::OK, axum::Json(value))
+}
+
+/// The job-log label `<kind>:<id>` for a caller, built only when the job log
+/// is on so the fast path allocates nothing with the log off.
+fn client_label(state: &AppState, kind: &str, id: Option<&str>) -> Option<String> {
+    state.job_log()?;
+    id.map(|id| format!("{kind}:{id}"))
 }
 
 /// Reads the `X-Turbofig-Session` header `POST /job` carries, when present.
@@ -1286,7 +1305,7 @@ mod tests {
         let direct = process_job(
             Job::parse(&json!({"op": "status"})).unwrap(),
             &state,
-            None,
+            CallCtx::default(),
             None,
         )
         .await;
@@ -1305,7 +1324,8 @@ mod tests {
         let router = build_router(state.clone());
         let body = json!({"op": "execute", "code": "return 1;"});
 
-        let direct = process_job(Job::parse(&body).unwrap(), &state, None, None).await;
+        let direct =
+            process_job(Job::parse(&body).unwrap(), &state, CallCtx::default(), None).await;
         let (status, via_http) = post_job(router, state.token(), body).await;
 
         assert_eq!(status, axum::http::StatusCode::OK);
@@ -1321,7 +1341,8 @@ mod tests {
         let router = build_router(state.clone());
         let body = json!({"op": "get_selection"});
 
-        let direct = process_job(Job::parse(&body).unwrap(), &state, None, None).await;
+        let direct =
+            process_job(Job::parse(&body).unwrap(), &state, CallCtx::default(), None).await;
         let (status, via_http) = post_job(router, state.token(), body).await;
 
         assert_eq!(status, axum::http::StatusCode::OK);
@@ -1336,7 +1357,8 @@ mod tests {
         let router = build_router(state.clone());
         let body = json!({"op": "screenshot"});
 
-        let direct = process_job(Job::parse(&body).unwrap(), &state, None, None).await;
+        let direct =
+            process_job(Job::parse(&body).unwrap(), &state, CallCtx::default(), None).await;
         let (status, via_http) = post_job(router, state.token(), body).await;
 
         assert_eq!(status, axum::http::StatusCode::OK);

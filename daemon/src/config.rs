@@ -61,6 +61,15 @@ fn clamp_request_timeout(d: Duration) -> Duration {
     }
 }
 
+/// True unless `TURBOFIG_JOB_LOG` is `0`: the per-job log (`jobs.log`) is on by default.
+pub fn job_log_enabled_from_env() -> bool {
+    job_log_enabled(std::env::var("TURBOFIG_JOB_LOG").ok().as_deref())
+}
+
+fn job_log_enabled(raw: Option<&str>) -> bool {
+    raw.map(str::trim) != Some("0")
+}
+
 /// Read the plugin reply timeout from `TURBOFIG_REQUEST_TIMEOUT_MS`.
 /// Default is 30000 ms. Clamped to `MAX_REQUEST_TIMEOUT_MS`.
 pub fn request_timeout_from_env() -> Duration {
@@ -244,6 +253,15 @@ mod tests {
     #[test]
     fn ws_port_defaults_to_18847_when_unset() {
         assert_eq!(port_or(None, 18847), 18847);
+    }
+
+    #[test]
+    fn the_job_log_is_on_unless_set_to_0() {
+        assert!(job_log_enabled(None));
+        assert!(job_log_enabled(Some("1")));
+        assert!(job_log_enabled(Some("")));
+        assert!(!job_log_enabled(Some("0")));
+        assert!(!job_log_enabled(Some(" 0 ")));
     }
 
     #[test]

@@ -298,6 +298,9 @@ pub struct AppState {
     /// `new_with_token`. `None` means MCP mode (an in-process test state has
     /// no home to persist a mode in, and `/mcp` stays open for it).
     home: Option<std::path::PathBuf>,
+    /// Sender of the per-job log (`job_log.rs`). `None` when the log is off
+    /// (`TURBOFIG_JOB_LOG=0`) and for every in-process test state.
+    job_log: Option<crate::job_log::JobLogTx>,
     /// The last token-restore failure text that was logged. Repeats of the
     /// same failure stay silent (`restore_token_if_missing`).
     token_restore_last_error: Mutex<Option<String>>,
@@ -368,6 +371,7 @@ impl AppState {
             job_counter: Arc::new(AtomicUsize::new(0)),
             plugin_seen_path,
             home: None,
+            job_log: None,
             token_restore_last_error: Mutex::new(None),
             token_restore_gave_up: std::sync::atomic::AtomicBool::new(false),
             lanes: Mutex::new(HashMap::new()),
@@ -431,6 +435,22 @@ impl AppState {
         // A leftover `mcp-http-off` meant "off", which is the new default.
         crate::plugin_files::remove_legacy_mcp_http_off(home);
         state
+    }
+
+    /// Attach the per-job log sender. Call before the state is shared.
+    pub fn set_job_log(&mut self, tx: crate::job_log::JobLogTx) {
+        self.job_log = Some(tx);
+    }
+
+    /// Builder form of `set_job_log`, for tests.
+    pub fn with_job_log(mut self, tx: crate::job_log::JobLogTx) -> Self {
+        self.job_log = Some(tx);
+        self
+    }
+
+    /// The per-job log sender, when the log is on.
+    pub(crate) fn job_log(&self) -> Option<&crate::job_log::JobLogTx> {
+        self.job_log.as_ref()
     }
 
     /// The Connection setting. Reads the `mcp-mode` marker in the home on

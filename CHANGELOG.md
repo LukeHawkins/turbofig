@@ -9,6 +9,11 @@ Releases are listed below, newest first. Unreleased changes go under [Unreleased
 
 ### Added
 
+- A per-job log. The daemon writes one JSON line per finished plugin job to
+  `~/.turbofig/jobs.log` (mode 0600, rotated at 10 MiB to `jobs.log.1`): the
+  queue time, the run time, the result code and the byte counts. It holds no
+  code and no file names. A job never waits for it. `TURBOFIG_JOB_LOG=0` turns
+  it off.
 - A per-call run budget. `execute` and `screenshot` take an optional `timeoutMs`
   (1000 to 600000, default 30000) on MCP, `POST /job` and the file bridge.
   `turbofig js --timeout <seconds>` (1 to 600) sets it from the command line.

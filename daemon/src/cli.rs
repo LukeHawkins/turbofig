@@ -575,7 +575,7 @@ fn remove_app_bundle_best_effort(_applications_dir: &Path) {}
 /// Keep this in sync with every file the daemon writes to `home` (see
 /// `token.rs`'s `ensure_token`, `plugin_files.rs`'s `write_plugin_files` and
 /// `mark_plugin_seen`, `first_run.rs`, `main.rs`'s `daemon.log` open, and
-/// `spawn.rs`'s `rotate_log_if_oversize`, which can produce `daemon.log.1`):
+/// `spawn.rs`'s `rotate_file_if_oversize`, which can produce `daemon.log.1` and `jobs.log.1`, and `job_log.rs`'s `jobs.log`):
 /// an entry missing here survives a `--purge`, so the directory is never
 /// left empty, is never removed, and a reinstall wrongly skips the
 /// first-run walkthrough because `plugin-seen` is still there.
@@ -586,6 +586,8 @@ const PURGE_ENTRIES: &[&str] = &[
     "outbox",
     "daemon.log",
     "daemon.log.1",
+    "jobs.log",
+    "jobs.log.1",
     "plugin-seen",
     "daemon.lock",
     "mcp-mode",

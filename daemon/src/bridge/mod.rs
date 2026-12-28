@@ -641,7 +641,8 @@ async fn scan_and_service(
                 let in_flight_id = job_id.clone();
                 tokio::spawn(async move {
                     let _job_guard = job_guard;
-                    let result = process_job(job, &state, None, Some(&outbox_owned)).await;
+                    let result =
+                        process_job(job, &state, CallCtx::default(), Some(&outbox_owned)).await;
                     write_result(&outbox_owned, &job_id, result).await;
                     in_flight
                         .lock()
@@ -732,23 +733,21 @@ async fn delete_stale_result(outbox: &Path, job_id: &str) {
 /// file-mode output entirely, matching an `AppState` with no screenshot
 /// directory configured (e.g. `AppState::with_timeout` in a test).
 ///
-/// `session_id` is the fileKey-pairing session to route this job under (see
-/// `routing::resolve_route`): the filesystem bridge has no notion of a
-/// session at all, so its one call site always passes `None`; `POST /job`
-/// passes whatever `X-Turbofig-Session` header the caller sent (see
+/// `ctx.session_id` is the fileKey-pairing session to route this job under
+/// (see `routing::resolve_route`): the filesystem bridge has no notion of a
+/// session at all, so its one call site passes none; `POST /job` passes
+/// whatever `X-Turbofig-Session` header the caller sent (see
 /// `mcp::job_session_id`), which is how the stdio MCP proxy (`proxy.rs`)
 /// gets the same per-session fileKey pairing an HTTP MCP session gets from
-/// its `mcp-session-id` header.
+/// its `mcp-session-id` header. `ctx.client` names the caller in the job
+/// log. A per-call `timeoutMs` in the job overrides `ctx.timeout`.
 pub(crate) async fn process_job(
     job: Job,
     state: &Arc<AppState>,
-    session_id: Option<&str>,
+    ctx: CallCtx<'_>,
     output_dir: Option<&Path>,
 ) -> serde_json::Value {
-    let ctx = CallCtx {
-        session_id,
-        ..Default::default()
-    };
+    let session_id = ctx.session_id;
     match job {
         Job::Files => crate::ops::run_files(state).await,
         Job::Status(p) => crate::ops::run_status(state, session_id, p.file_key.as_deref()).await,

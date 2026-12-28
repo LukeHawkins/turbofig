@@ -2,6 +2,7 @@
 
 use crate::image;
 use crate::ops::budget::{inline_screenshot_warning, with_warning};
+use crate::ops::span::JobSpan;
 use crate::ops::{budget_ms, CallCtx};
 use crate::plugin_call::{
     busy_json, call_plugin, idempotency_error_json, plugin_disconnected_json, CallOutcome,
@@ -46,8 +47,9 @@ pub async fn run_screenshot(
     max_dim: u32,
     full_res: bool,
 ) -> Value {
+    let entered = std::time::Instant::now();
     let session_id = ctx.session_id;
-    let (conn_id, tx, _, _) = match resolve_route_graced(state, session_id, file_key).await {
+    let (conn_id, tx, fk, _) = match resolve_route_graced(state, session_id, file_key).await {
         Ok(r) => r,
         Err(e) => return route_error_to_json(e),
     };
@@ -57,119 +59,131 @@ pub async fn run_screenshot(
         Err(busy) => return busy_json(busy.queue_depth, busy.retry_after_ms),
     };
 
-    let scale = scale.clamp(MIN_SCALE, MAX_SCALE);
-    let budget = ctx.run_budget(state.request_timeout);
-    let max_dim = max_dim.max(1);
-    let request = screenshot_frame(
-        scale,
-        node_id,
-        session_id,
-        budget_ms(budget),
-        max_dim,
-        full_res,
-    );
+    let mut span = JobSpan::start(state, "screenshot", &fk, ctx.client, entered, 0);
+    // The job body runs in a block so each early `return` is the reply the
+    // span records.
+    let reply = async {
+        let scale = scale.clamp(MIN_SCALE, MAX_SCALE);
+        let budget = ctx.run_budget(state.request_timeout);
+        let max_dim = max_dim.max(1);
+        let request = screenshot_frame(
+            scale,
+            node_id,
+            session_id,
+            budget_ms(budget),
+            max_dim,
+            full_res,
+        );
 
-    let (id, outcome) = call_plugin(state, conn_id, &tx, request, budget).await;
+        span.sent();
+        let (id, outcome) = call_plugin(state, conn_id, &tx, request, budget).await;
+        span.set_id(id);
 
-    let reply = match outcome {
-        CallOutcome::Reply(reply) => reply,
-        CallOutcome::Disconnected(started) => return idempotency_error_json(started),
-        CallOutcome::NotConnected => return plugin_disconnected_json(),
-        CallOutcome::TimedOut(started) => return idempotency_error_json(started),
-    };
+        let reply = match outcome {
+            CallOutcome::Reply(reply) => reply,
+            CallOutcome::Disconnected(started) => return idempotency_error_json(started),
+            CallOutcome::NotConnected => return plugin_disconnected_json(),
+            CallOutcome::TimedOut(started) => return idempotency_error_json(started),
+        };
 
-    if !reply.get("ok").and_then(|v| v.as_bool()).unwrap_or(false) {
-        let error = reply
-            .get("error")
-            .and_then(|v| v.as_str())
-            .unwrap_or("screenshot failed")
-            .to_owned();
-        let code = reply
-            .get("code")
-            .and_then(|v| v.as_str())
-            .unwrap_or("script_error")
-            .to_owned();
-        return json!({"ok": false, "error": error, "code": code});
-    }
-    let Some(png_b64) = reply.get("png").and_then(|v| v.as_str()) else {
-        return json!({"ok": false, "error": "screenshot failed"});
-    };
-    // Read plugin-reported dims as f64: node dimensions can be fractional,
-    // and as_u64 would silently truncate a fractional value to 0.
-    let plugin_w = reply.get("w").and_then(|v| v.as_f64()).unwrap_or(0.0);
-    let plugin_h = reply.get("h").and_then(|v| v.as_f64()).unwrap_or(0.0);
+        if !reply.get("ok").and_then(|v| v.as_bool()).unwrap_or(false) {
+            let error = reply
+                .get("error")
+                .and_then(|v| v.as_str())
+                .unwrap_or("screenshot failed")
+                .to_owned();
+            let code = reply
+                .get("code")
+                .and_then(|v| v.as_str())
+                .unwrap_or("script_error")
+                .to_owned();
+            return json!({"ok": false, "error": error, "code": code});
+        }
+        let Some(png_b64) = reply.get("png").and_then(|v| v.as_str()) else {
+            return json!({"ok": false, "error": "screenshot failed"});
+        };
+        // Read plugin-reported dims as f64: node dimensions can be fractional,
+        // and as_u64 would silently truncate a fractional value to 0.
+        let plugin_w = reply.get("w").and_then(|v| v.as_f64()).unwrap_or(0.0);
+        let plugin_h = reply.get("h").and_then(|v| v.as_f64()).unwrap_or(0.0);
 
-    let raw_bytes = match B64.decode(png_b64) {
-        Ok(b) => b,
-        Err(_) => return json!({"ok": false, "error": "invalid base64 png"}),
-    };
+        let raw_bytes = match B64.decode(png_b64) {
+            Ok(b) => b,
+            Err(_) => return json!({"ok": false, "error": "invalid base64 png"}),
+        };
 
-    // Peek the header only; a full decode is needed only when a resize is
-    // actually required.
-    let probed = image::probe_dims(&raw_bytes);
-    let needs_resize = !full_res && probed.map(|(w, h)| w.max(h) > max_dim).unwrap_or(false);
+        span.set_img(raw_bytes.len());
+        // Peek the header only; a full decode is needed only when a resize is
+        // actually required.
+        let probed = image::probe_dims(&raw_bytes);
+        let needs_resize = !full_res && probed.map(|(w, h)| w.max(h) > max_dim).unwrap_or(false);
 
-    // `resized` is true only when the bytes in `final_bytes` differ from the
-    // plugin's original PNG, so the inline path below knows whether it can
-    // reuse the plugin's own base64 verbatim or must re-encode.
-    let (final_bytes, w, h, resized): (Vec<u8>, Value, Value, bool) = if needs_resize {
-        // The expensive path: full pixel decode + resize + PNG re-encode.
-        // Run it on a blocking thread so it never stalls the async runtime.
-        // The bytes move in and come back, so there is no multi-MB clone.
-        match tokio::task::spawn_blocking(move || {
-            let (out, rw, rh) = image::resize_png(&raw_bytes, max_dim);
-            (out, rw, rh, raw_bytes)
-        })
-        .await
-        {
-            Ok((resized_bytes, rw, rh, _)) if !(rw == 0 && rh == 0) => {
-                (resized_bytes, json!(rw), json!(rh), true)
+        // `resized` is true only when the bytes in `final_bytes` differ from the
+        // plugin's original PNG, so the inline path below knows whether it can
+        // reuse the plugin's own base64 verbatim or must re-encode.
+        let (final_bytes, w, h, resized): (Vec<u8>, Value, Value, bool) = if needs_resize {
+            // The expensive path: full pixel decode + resize + PNG re-encode.
+            // Run it on a blocking thread so it never stalls the async runtime.
+            // The bytes move in and come back, so there is no multi-MB clone.
+            match tokio::task::spawn_blocking(move || {
+                let (out, rw, rh) = image::resize_png(&raw_bytes, max_dim);
+                (out, rw, rh, raw_bytes)
+            })
+            .await
+            {
+                Ok((resized_bytes, rw, rh, _)) if !(rw == 0 && rh == 0) => {
+                    (resized_bytes, json!(rw), json!(rh), true)
+                }
+                // resize_png failed to decode: keep the untouched input and the
+                // plugin's own reported dims.
+                Ok((_, _, _, orig)) => (orig, json!(plugin_w), json!(plugin_h), false),
+                Err(_) => return json!({"ok": false, "error": "screenshot resize task failed"}),
             }
-            // resize_png failed to decode: keep the untouched input and the
-            // plugin's own reported dims.
-            Ok((_, _, _, orig)) => (orig, json!(plugin_w), json!(plugin_h), false),
-            Err(_) => return json!({"ok": false, "error": "screenshot resize task failed"}),
-        }
-    } else {
-        // No resize needed: pass the bytes through untouched. Dims come from
-        // the cheap header probe, falling back to the plugin's own report
-        // when the payload was not a decodable PNG (test stubs).
-        match probed {
-            Some((w, h)) => (raw_bytes, json!(w), json!(h), false),
-            None => (raw_bytes, json!(plugin_w), json!(plugin_h), false),
-        }
-    };
-
-    if return_mode == "inline" {
-        let (out_b64, len) = if resized {
-            let s = B64.encode(&final_bytes);
-            let len = s.len();
-            (s, len)
         } else {
-            // Reuse the plugin's own base64 verbatim: no decode, no
-            // re-encode, no extra allocation beyond this one Value::String.
-            (png_b64.to_owned(), png_b64.len())
+            // No resize needed: pass the bytes through untouched. Dims come from
+            // the cheap header probe, falling back to the plugin's own report
+            // when the payload was not a decodable PNG (test stubs).
+            match probed {
+                Some((w, h)) => (raw_bytes, json!(w), json!(h), false),
+                None => (raw_bytes, json!(plugin_w), json!(plugin_h), false),
+            }
         };
-        let resp = json!({"ok": true, "w": w, "h": h, "png": out_b64});
-        with_warning(resp, inline_screenshot_warning(len))
-    } else {
-        let Some(dir) = output_dir else {
-            return json!({"ok": false, "error": "file mode needs an output dir"});
-        };
-        if let Err(e) = tokio::fs::create_dir_all(dir).await {
-            return json!({"ok": false, "error": format!("write failed: {e}")});
+
+        if return_mode == "inline" {
+            let (out_b64, len) = if resized {
+                let s = B64.encode(&final_bytes);
+                let len = s.len();
+                (s, len)
+            } else {
+                // Reuse the plugin's own base64 verbatim: no decode, no
+                // re-encode, no extra allocation beyond this one Value::String.
+                (png_b64.to_owned(), png_b64.len())
+            };
+            span.set_out(len);
+            let resp = json!({"ok": true, "w": w, "h": h, "png": out_b64});
+            with_warning(resp, inline_screenshot_warning(len))
+        } else {
+            let Some(dir) = output_dir else {
+                return json!({"ok": false, "error": "file mode needs an output dir"});
+            };
+            if let Err(e) = tokio::fs::create_dir_all(dir).await {
+                return json!({"ok": false, "error": format!("write failed: {e}")});
+            }
+            // Name the file by the (randomly started, monotonic) request id plus
+            // base36 millis, never by a restart-local counter alone. A short
+            // suffix is added when the name is taken, so calls in the same
+            // millisecond and daemon restarts never overwrite an old file.
+            let stem = screenshot_stem(id);
+            let path = match write_unique(dir, &stem, &final_bytes).await {
+                Ok(p) => p,
+                Err(e) => return json!({"ok": false, "error": format!("write failed: {e}")}),
+            };
+            json!({"ok": true, "path": path.to_string_lossy(), "w": w, "h": h})
         }
-        // Name the file by the (randomly started, monotonic) request id plus
-        // base36 millis, never by a restart-local counter alone. A short
-        // suffix is added when the name is taken, so calls in the same
-        // millisecond and daemon restarts never overwrite an old file.
-        let stem = screenshot_stem(id);
-        let path = match write_unique(dir, &stem, &final_bytes).await {
-            Ok(p) => p,
-            Err(e) => return json!({"ok": false, "error": format!("write failed: {e}")}),
-        };
-        json!({"ok": true, "path": path.to_string_lossy(), "w": w, "h": h})
     }
+    .await;
+    span.finish(&reply);
+    reply
 }
 
 /// Build the outbound SCREENSHOT frame. `maxDim` goes to the plugin only when

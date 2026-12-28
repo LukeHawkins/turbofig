@@ -63,7 +63,7 @@ const LOG_ROTATE_THRESHOLD_BYTES: u64 = 5 * 1024 * 1024;
 /// Opens `path` for append, creating it with mode 0600. A symlink at `path`
 /// is never followed (`O_NOFOLLOW`): the open fails instead, so a planted
 /// link cannot redirect the log (and its content) to another file.
-fn open_log_nofollow(path: &Path) -> io::Result<std::fs::File> {
+pub(crate) fn open_log_nofollow(path: &Path) -> io::Result<std::fs::File> {
     let mut opts = std::fs::OpenOptions::new();
     opts.create(true).append(true);
     #[cfg(unix)]
@@ -93,18 +93,31 @@ fn open_log_nofollow(path: &Path) -> io::Result<std::fs::File> {
 /// race to do the exact same rotation: the log has already been rotated by
 /// the winner, which is all this call was ever trying to accomplish.
 fn rotate_log_if_oversize(home: &Path) -> io::Result<()> {
-    let log_path = home.join("daemon.log");
-    let metadata = match std::fs::metadata(&log_path) {
+    rotate_file_if_oversize(
+        &home.join("daemon.log"),
+        &home.join("daemon.log.1"),
+        LOG_ROTATE_THRESHOLD_BYTES,
+    )
+}
+
+/// Renames `path` to `rotated` when `path` is over `threshold` bytes (the
+/// rule `rotate_log_if_oversize` documents, for any log). A rename onto an
+/// existing `rotated` replaces it (same filesystem, same directory), so this
+/// always keeps exactly one rotated generation. `jobs.log` uses it too.
+pub(crate) fn rotate_file_if_oversize(
+    path: &Path,
+    rotated: &Path,
+    threshold: u64,
+) -> io::Result<()> {
+    let metadata = match std::fs::metadata(path) {
         Ok(m) => m,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
         Err(e) => return Err(e),
     };
-    if metadata.len() <= LOG_ROTATE_THRESHOLD_BYTES {
+    if metadata.len() <= threshold {
         return Ok(());
     }
-    // A rename onto an existing daemon.log.1 replaces it (same filesystem,
-    // same directory), so this always keeps exactly one rotated generation.
-    rename_log_tolerating_concurrent_rotation(&log_path, &home.join("daemon.log.1"))
+    rename_log_tolerating_concurrent_rotation(path, rotated)
 }
 
 /// Renames `log_path` to `rotated_path`, treating `NotFound` as success: the

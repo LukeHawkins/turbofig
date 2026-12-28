@@ -188,6 +188,13 @@ could otherwise open the socket and receive the AI's jobs.
   tasks. It never logs job eval code or file content. Above 5 MiB it rotates
   to `daemon.log.1` at every daemon start, including a launchd relaunch
   under autostart, not only an ad-hoc detached start.
+- **`jobs.log` is a per-job record with no content.** One JSON line per plugin
+  job: operation, `fileKey`, client label, request id, timings, result code and
+  byte counts. It never holds eval code, results, screenshots or Figma file
+  names. The file is mode 0600, opens with `O_NOFOLLOW`, is refused when it is
+  a symlink or owned by another user, and rotates at 10 MiB to `jobs.log.1`.
+  `TURBOFIG_JOB_LOG=0` turns it off. The client label is the MCP or proxy
+  session id, which is not a secret.
 - **Release binaries are not code-signed or notarized today.** Each GitHub
   release ships through `cargo-dist` with a Homebrew installer; the
   generated formula pins a SHA256 checksum for each artifact, and

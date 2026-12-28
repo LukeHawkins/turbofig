@@ -1,6 +1,7 @@
 //! `turbofig_execute`: run JavaScript in the Figma plugin context.
 
 use crate::ops::budget::{read_budget_warning, with_warning};
+use crate::ops::span::JobSpan;
 use crate::ops::{budget_ms, CallCtx};
 use crate::plugin_call::{
     busy_json, call_plugin, idempotency_error_json, plugin_disconnected_json, CallOutcome,
@@ -41,8 +42,9 @@ pub async fn run_execute(
     file_key: Option<&str>,
     code: &str,
 ) -> Value {
+    let entered = std::time::Instant::now();
     let session_id = ctx.session_id;
-    let (conn_id, tx, _, _) = match resolve_route_graced(state, session_id, file_key).await {
+    let (conn_id, tx, fk, _) = match resolve_route_graced(state, session_id, file_key).await {
         Ok(r) => r,
         Err(e) => return route_error_to_json(e),
     };
@@ -52,6 +54,14 @@ pub async fn run_execute(
         Err(busy) => return busy_json(busy.queue_depth, busy.retry_after_ms),
     };
 
+    let mut span = JobSpan::start(
+        state,
+        "execute",
+        &fk,
+        ctx.client,
+        entered,
+        code.len() as u64,
+    );
     let budget = ctx.run_budget(state.request_timeout);
     let request = json!({
         "type": "EXECUTE",
@@ -60,13 +70,16 @@ pub async fn run_execute(
         "timeoutMs": budget_ms(budget)
     });
     let wait = budget + EXECUTE_GRACE;
-    let (_, outcome) = call_plugin(state, conn_id, &tx, request, wait).await;
+    span.sent();
+    let (id, outcome) = call_plugin(state, conn_id, &tx, request, wait).await;
+    span.set_id(id);
 
-    match outcome {
+    let reply = match outcome {
         CallOutcome::Reply(reply) => {
             if reply.get("ok").and_then(|v| v.as_bool()).unwrap_or(false) {
                 let result = reply.get("result").cloned().unwrap_or(Value::Null);
                 let len = serde_json::to_string(&result).map(|s| s.len()).unwrap_or(0);
+                span.set_out(len);
                 let resp = if result.is_null() {
                     json!({"ok": true})
                 } else {
@@ -90,7 +103,9 @@ pub async fn run_execute(
         CallOutcome::Disconnected(started) => idempotency_error_json(started),
         CallOutcome::NotConnected => plugin_disconnected_json(),
         CallOutcome::TimedOut(started) => idempotency_error_json(started),
-    }
+    };
+    span.finish(&reply);
+    reply
 }
 
 #[cfg(test)]
@@ -194,5 +209,103 @@ mod tests {
         let v = run_execute(&state, &ctx, None, "return 1").await;
         assert!(started.elapsed() < Duration::from_secs(5));
         assert_eq!(v["ok"], json!(false));
+    }
+
+    fn logged_state() -> (Arc<AppState>, mpsc::Receiver<crate::job_log::JobRecord>) {
+        let (log_tx, log_rx) = crate::job_log::channel(16);
+        let state =
+            Arc::new(AppState::with_timeout(Duration::from_millis(300)).with_job_log(log_tx));
+        (state, log_rx)
+    }
+
+    #[tokio::test]
+    async fn a_finished_job_emits_a_record_with_code_and_bytes() {
+        let (state, mut log_rx) = logged_state();
+        let (tx, mut rx) = mpsc::unbounded_channel::<String>();
+        let conn = state.add_connection(tx);
+        state.set_connection_info(conn, "fk1".to_owned(), "Secret File Name".to_owned());
+        let state2 = state.clone();
+        tokio::spawn(async move {
+            let msg = rx.recv().await.expect("frame");
+            let req: Value = serde_json::from_str(&msg).expect("frame json");
+            let id = req["requestId"].as_u64().expect("requestId");
+            state2.resolve(id, conn, json!({"ok": true, "result": "abcdef"}));
+        });
+        let ctx = CallCtx {
+            client: Some("job:7f3a"),
+            ..Default::default()
+        };
+        let code = "return 'top secret code';";
+        let v = run_execute(&state, &ctx, None, code).await;
+        assert_eq!(v["ok"], json!(true));
+
+        let rec = log_rx.try_recv().expect("one record");
+        assert!(log_rx.try_recv().is_err(), "exactly one record");
+        assert_eq!(rec.op, "execute");
+        assert_eq!(rec.file, "fk1");
+        assert_eq!(rec.client.as_deref(), Some("job:7f3a"));
+        assert_eq!(rec.code, "ok");
+        assert_eq!(rec.in_bytes, code.len() as u64);
+        assert_eq!(rec.out_bytes, "\"abcdef\"".len() as u64);
+        assert_ne!(rec.id, 0);
+        // The line carries neither the code text nor the file name.
+        let line = rec.to_line();
+        assert!(!line.contains("secret"), "{line}");
+        assert!(!line.contains("Secret File Name"), "{line}");
+
+        // A failed job logs the reply's code.
+        let (tx, mut rx) = mpsc::unbounded_channel::<String>();
+        let conn = state.add_connection(tx);
+        state.set_connection_info(conn, "fk2".to_owned(), "F2".to_owned());
+        let state3 = state.clone();
+        tokio::spawn(async move {
+            let msg = rx.recv().await.expect("frame");
+            let req: Value = serde_json::from_str(&msg).expect("frame json");
+            let id = req["requestId"].as_u64().expect("requestId");
+            state3.resolve(
+                id,
+                conn,
+                json!({"ok": false, "error": "boom", "code": "script_error"}),
+            );
+        });
+        let _ = run_execute(&state, &CallCtx::default(), Some("fk2"), "x").await;
+        let rec = log_rx.try_recv().expect("second record");
+        assert_eq!(rec.code, "script_error");
+        assert_eq!(rec.client, None);
+    }
+
+    #[tokio::test]
+    async fn a_dropped_call_logs_cancelled() {
+        let (state, mut log_rx) = logged_state();
+        let (tx, _rx) = mpsc::unbounded_channel::<String>();
+        let conn = state.add_connection(tx);
+        state.set_connection_info(conn, "fk1".to_owned(), "File 1".to_owned());
+        // The plugin never answers; drop the call after 50 ms.
+        let _ = tokio::time::timeout(
+            Duration::from_millis(50),
+            run_execute(&state, &CallCtx::default(), Some("fk1"), "return 1"),
+        )
+        .await;
+        let rec = log_rx.try_recv().expect("a cancelled record");
+        assert_eq!(rec.code, "cancelled");
+        assert_eq!(rec.file, "fk1");
+    }
+
+    #[tokio::test]
+    async fn a_timed_out_job_logs_its_reply_code() {
+        let (state, mut log_rx) = logged_state();
+        let (tx, _rx) = mpsc::unbounded_channel::<String>();
+        let conn = state.add_connection(tx);
+        state.set_connection_info(conn, "fk1".to_owned(), "File 1".to_owned());
+        let v = run_execute(&state, &CallCtx::default(), Some("fk1"), "return 1").await;
+        let rec = log_rx.try_recv().expect("a record");
+        assert_eq!(rec.code, v["code"].as_str().unwrap());
+        assert!(rec.run_ms >= 100, "run_ms {}", rec.run_ms);
+    }
+
+    #[tokio::test]
+    async fn a_state_without_a_job_log_still_runs_jobs() {
+        let v = run_with_reply(json!({"ok": true})).await;
+        assert_eq!(v, json!({"ok": true}));
     }
 }
