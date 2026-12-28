@@ -23,20 +23,27 @@ const SLOW_POLL: Duration = Duration::from_millis(20);
 /// Largest result file this command reads (a sanity bound, not a daemon limit).
 const MAX_RESULT_BYTES: u64 = 256 * 1024 * 1024;
 
-const USAGE: &str = "usage: turbofig js [--file <fileKey>] <<'EOF'\n<JS code, or a job JSON object with an \"op\" field>\nEOF";
+const USAGE: &str = "usage: turbofig js [--file <fileKey>] [--timeout <seconds>] <<'EOF'\n<JS code, or a job JSON object with an \"op\" field>\nEOF";
 
 /// Builds the job from stdin text. A JSON object with a string `op` field is
 /// a ready job and is sent as given (`fileKey` is added when `--file` is set
 /// and the job has none). Anything else is JS code for an `execute` job. A
 /// JSON object with `op` is never valid as a JS statement, so the 2 cases do
-/// not overlap.
-pub fn build_job(stdin: &str, file_key: Option<&str>) -> Value {
+/// not overlap. `timeout_ms` (from `--timeout`) is added the same way as
+/// `fileKey`: a `timeoutMs` already in the job wins. Only `execute` and
+/// `screenshot` jobs take it.
+pub fn build_job(stdin: &str, file_key: Option<&str>, timeout_ms: Option<u64>) -> Value {
     let trimmed = stdin.trim();
     if trimmed.starts_with('{') {
         if let Ok(Value::Object(mut map)) = serde_json::from_str::<Value>(trimmed) {
-            if map.get("op").is_some_and(Value::is_string) {
+            if let Some(op) = map.get("op").and_then(Value::as_str).map(str::to_owned) {
                 if let Some(key) = file_key {
                     map.entry("fileKey").or_insert_with(|| json!(key));
+                }
+                if let Some(ms) =
+                    timeout_ms.filter(|_| matches!(op.as_str(), "execute" | "screenshot"))
+                {
+                    map.entry("timeoutMs").or_insert_with(|| json!(ms));
                 }
                 return Value::Object(map);
             }
@@ -46,8 +53,25 @@ pub fn build_job(stdin: &str, file_key: Option<&str>) -> Value {
     if let Some(key) = file_key {
         job["fileKey"] = json!(key);
     }
+    if let Some(ms) = timeout_ms {
+        job["timeoutMs"] = json!(ms);
+    }
     job
 }
+
+/// The per-call run budget a job carries, clamped like the daemon clamps it.
+/// `None` when the job has no usable `timeoutMs`; the daemon then rejects a
+/// bad value itself.
+fn job_timeout(job: &Value) -> Option<Duration> {
+    let ms = job.get("timeoutMs")?.as_u64()?;
+    Some(Duration::from_millis(ms.clamp(
+        crate::ops::MIN_CALL_TIMEOUT_MS,
+        crate::ops::MAX_CALL_TIMEOUT_MS,
+    )))
+}
+
+/// Grace the daemon adds to a run budget before it gives up on an execute.
+const DAEMON_GRACE: Duration = Duration::from_millis(1_000);
 
 /// A 32-hex-char job id from the OS CSPRNG.
 fn new_job_id() -> String {
@@ -467,7 +491,7 @@ fn execute(
     wait: Duration,
     alive: &mut dyn FnMut() -> bool,
 ) -> (Vec<u8>, i32) {
-    execute_with(dir, text, file_key, shot, None, wait, alive, None)
+    execute_with(dir, text, file_key, shot, None, None, wait, alive, None)
 }
 
 /// `execute` with an optional claim grace for each job (Legacy mode).
@@ -478,11 +502,12 @@ fn execute_with(
     file_key: Option<&str>,
     shot: bool,
     shot_dim: Option<u32>,
+    timeout_ms: Option<u64>,
     wait: Duration,
     alive: &mut dyn FnMut() -> bool,
     claim_grace: Option<Duration>,
 ) -> (Vec<u8>, i32) {
-    let job = build_job(text, file_key);
+    let job = build_job(text, file_key, timeout_ms);
     if shot && job["op"] != json!("execute") {
         eprintln!("turbofig js: --shot works only with JS code or an execute job");
         return (Vec::new(), 2);
@@ -999,8 +1024,29 @@ fn stdin_wait() -> Duration {
         .unwrap_or(STDIN_FIRST_BYTE_WAIT)
 }
 
+/// How long to wait for a result: the job's own run budget when it has one,
+/// else the timeout the daemon recorded in its lock file (`lock_timeout`),
+/// else this process's environment for a legacy daemon. The daemon's grace
+/// and the margin come on top, so the daemon's own timeout result arrives
+/// first.
+fn result_wait(
+    mode: Mode,
+    lock_timeout: Option<Duration>,
+    call_timeout: Option<Duration>,
+) -> Duration {
+    let extra = DAEMON_GRACE + WAIT_MARGIN;
+    match (mode, call_timeout) {
+        (_, Some(t)) => t + extra,
+        (Mode::Locked | Mode::Unlocked(_), None) => {
+            lock_timeout.map(|t| t + extra).unwrap_or(FALLBACK_WAIT)
+        }
+        (Mode::Legacy, None) => crate::config::request_timeout_from_env() + extra,
+    }
+}
+
 /// Sends one job text to the daemon that serves `dir` (`mode` says how to
 /// watch it) and returns the stdout bytes and the exit code.
+#[allow(clippy::too_many_arguments)]
 fn serve(
     dir: &Path,
     mode: Mode,
@@ -1008,15 +1054,17 @@ fn serve(
     file_key: Option<&str>,
     shot: bool,
     shot_dim: Option<u32>,
+    timeout_ms: Option<u64>,
+    call_timeout: Option<Duration>,
 ) -> (Vec<u8>, i32) {
-    // The wait follows the timeout the daemon recorded, not this process's
-    // environment (an autostart service can carry a different value).
-    let wait = match mode {
-        Mode::Locked | Mode::Unlocked(_) => crate::secure_fs::read_lock_request_timeout(dir)
-            .map(|t| t + WAIT_MARGIN)
-            .unwrap_or(FALLBACK_WAIT),
-        Mode::Legacy => crate::config::request_timeout_from_env() + WAIT_MARGIN,
-    };
+    // The wait follows the per-call run budget when the job has one, else the
+    // timeout the daemon recorded, not this process's environment (an
+    // autostart service can carry a different value).
+    let wait = result_wait(
+        mode,
+        crate::secure_fs::read_lock_request_timeout(dir),
+        call_timeout,
+    );
     // An unlocked daemon is watched by pid and by its port. The pid alone can
     // be reused. The port connect is cached for `PORT_CHECK_EVERY`.
     let port = crate::config::port_from_env();
@@ -1043,6 +1091,7 @@ fn serve(
         file_key,
         shot,
         shot_dim,
+        timeout_ms,
         wait,
         &mut alive,
         claim_grace,
@@ -1065,6 +1114,7 @@ pub fn run(
     file_key: Option<&str>,
     shot: bool,
     shot_dim: Option<u32>,
+    timeout_secs: Option<u64>,
     dir_arg: Option<&str>,
     guide: bool,
 ) -> i32 {
@@ -1102,7 +1152,8 @@ pub fn run(
         return 2;
     }
     // Check usage errors before the daemon starts.
-    let probe = build_job(&text, file_key);
+    let timeout_ms = timeout_secs.map(|s| s.saturating_mul(1000));
+    let probe = build_job(&text, file_key, timeout_ms);
     if shot && probe["op"] != json!("execute") {
         eprintln!("turbofig js: --shot works only with JS code or an execute job");
         return 2;
@@ -1114,6 +1165,7 @@ pub fn run(
         );
         return 2;
     }
+    let call_timeout = job_timeout(&probe);
     drop(probe);
     let (dir, default_folder) = match resolve_dir(dir_arg) {
         Ok(d) => d,
@@ -1129,7 +1181,16 @@ pub fn run(
         Ok(m) => m,
         Err(e) => return exit_with_bridge_error(&e),
     };
-    let (out, code) = serve(&dir, mode, &text, file_key, shot, shot_dim);
+    let (out, code) = serve(
+        &dir,
+        mode,
+        &text,
+        file_key,
+        shot,
+        shot_dim,
+        timeout_ms,
+        call_timeout,
+    );
     let mut stdout = std::io::stdout().lock();
     let _ = stdout.write_all(&out);
     let _ = stdout.flush();
@@ -1180,7 +1241,16 @@ fn run_guide(dir_arg: Option<&str>) -> i32 {
         Ok(m) => m,
         Err(e) => return exit_with_bridge_error(&e),
     };
-    let (out, _) = serve(&dir, mode, "{\"op\":\"files\"}", None, false, None);
+    let (out, _) = serve(
+        &dir,
+        mode,
+        "{\"op\":\"files\"}",
+        None,
+        false,
+        None,
+        None,
+        None,
+    );
     let listed = parse_files(&out);
     let dir_text = dir.display().to_string();
     let custom = if default_folder {
@@ -1233,7 +1303,7 @@ mod tests {
 
     #[test]
     fn plain_js_becomes_an_execute_job() {
-        let job = build_job("return figma.root.name;\n", None);
+        let job = build_job("return figma.root.name;\n", None, None);
         assert_eq!(
             job,
             json!({"op": "execute", "code": "return figma.root.name;\n"})
@@ -1242,22 +1312,89 @@ mod tests {
 
     #[test]
     fn a_job_object_with_op_is_sent_unchanged() {
-        let job = build_job("  {\"op\":\"status\"}\n", None);
+        let job = build_job("  {\"op\":\"status\"}\n", None, None);
         assert_eq!(job, json!({"op": "status"}));
     }
 
     #[test]
     fn file_flag_adds_file_key_to_code_and_to_a_job_without_one() {
-        assert_eq!(build_job("return 1", Some("abc"))["fileKey"], json!("abc"));
         assert_eq!(
-            build_job("{\"op\":\"status\"}", Some("abc")),
+            build_job("return 1", Some("abc"), None)["fileKey"],
+            json!("abc")
+        );
+        assert_eq!(
+            build_job("{\"op\":\"status\"}", Some("abc"), None),
             json!({"op": "status", "fileKey": "abc"})
         );
     }
 
     #[test]
+    fn timeout_flag_sets_timeout_ms_on_code_and_on_execute_and_screenshot_jobs() {
+        assert_eq!(
+            build_job("return 1", None, Some(90_000))["timeoutMs"],
+            json!(90_000)
+        );
+        for op in ["execute", "screenshot"] {
+            let text = format!("{{\"op\":\"{op}\",\"code\":\"1\"}}");
+            assert_eq!(
+                build_job(&text, None, Some(5_000))["timeoutMs"],
+                json!(5_000),
+                "{op}"
+            );
+        }
+        // Other ops take no run budget.
+        let job = build_job("{\"op\":\"status\"}", None, Some(5_000));
+        assert!(job.get("timeoutMs").is_none(), "{job}");
+        // No flag, no field.
+        assert!(build_job("return 1", None, None).get("timeoutMs").is_none());
+    }
+
+    #[test]
+    fn a_timeout_in_the_job_json_wins_over_the_flag() {
+        let job = build_job(
+            "{\"op\":\"execute\",\"code\":\"1\",\"timeoutMs\":12000}",
+            None,
+            Some(90_000),
+        );
+        assert_eq!(job["timeoutMs"], json!(12_000));
+        assert_eq!(job_timeout(&job), Some(Duration::from_millis(12_000)));
+    }
+
+    #[test]
+    fn job_timeout_is_clamped_and_ignores_a_missing_or_bad_value() {
+        let of = |v: Value| job_timeout(&json!({"op": "execute", "timeoutMs": v}));
+        assert_eq!(of(json!(5)), Some(Duration::from_millis(1_000)));
+        assert_eq!(of(json!(10_000_000)), Some(Duration::from_millis(600_000)));
+        assert_eq!(of(json!("5000")), None);
+        assert_eq!(job_timeout(&json!({"op": "execute"})), None);
+    }
+
+    #[test]
+    fn the_wait_follows_the_per_call_budget_plus_grace_and_margin() {
+        let lock = Some(Duration::from_secs(30));
+        let extra = Duration::from_secs(6);
+        assert_eq!(
+            result_wait(Mode::Locked, lock, None),
+            Duration::from_secs(30) + extra
+        );
+        assert_eq!(
+            result_wait(Mode::Locked, lock, Some(Duration::from_secs(120))),
+            Duration::from_secs(120) + extra
+        );
+        assert_eq!(
+            result_wait(Mode::Unlocked(1), None, Some(Duration::from_secs(2))),
+            Duration::from_secs(2) + extra
+        );
+        assert_eq!(result_wait(Mode::Locked, None, None), FALLBACK_WAIT);
+    }
+
+    #[test]
     fn file_flag_never_overrides_an_existing_file_key() {
-        let job = build_job("{\"op\":\"status\",\"fileKey\":\"mine\"}", Some("abc"));
+        let job = build_job(
+            "{\"op\":\"status\",\"fileKey\":\"mine\"}",
+            Some("abc"),
+            None,
+        );
         assert_eq!(job["fileKey"], json!("mine"));
     }
 
@@ -1270,7 +1407,7 @@ mod tests {
             "[1,2]",
             "{\"op\":\"x\"",
         ] {
-            let job = build_job(src, None);
+            let job = build_job(src, None, None);
             assert_eq!(job["op"], json!("execute"), "{src}");
             assert_eq!(job["code"], json!(src), "{src}");
         }
@@ -1279,7 +1416,7 @@ mod tests {
     #[test]
     fn a_js_block_that_starts_with_a_brace_is_code() {
         let src = "{ const a = 1; return a; }";
-        assert_eq!(build_job(src, None)["op"], json!("execute"));
+        assert_eq!(build_job(src, None, None)["op"], json!("execute"));
     }
 
     #[test]
@@ -1899,6 +2036,7 @@ mod tests {
             None,
             true,
             Some(1600),
+            None,
             WAIT,
             &mut || true,
             None,

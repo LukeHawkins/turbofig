@@ -398,7 +398,8 @@ async fn test_get_selection_default_no_fields_no_depth() {
     let ws_addr = spawn_ws(state.clone()).await;
     spawn_echo_plugin(ws_addr, &state).await;
 
-    let result = turbofig::run_get_selection(&state, None, None, None, None).await;
+    let result =
+        turbofig::run_get_selection(&state, &turbofig::CallCtx::default(), None, None, None).await;
     assert_eq!(
         result["ok"],
         serde_json::json!(true),
@@ -425,7 +426,14 @@ async fn test_get_selection_fields_and_depth_forwarded() {
     spawn_echo_plugin(ws_addr, &state).await;
 
     let fields = vec!["opacity".to_owned(), "visible".to_owned()];
-    let result = turbofig::run_get_selection(&state, None, None, Some(&fields), Some(2)).await;
+    let result = turbofig::run_get_selection(
+        &state,
+        &turbofig::CallCtx::default(),
+        None,
+        Some(&fields),
+        Some(2),
+    )
+    .await;
     assert_eq!(
         result["ok"],
         serde_json::json!(true),
@@ -486,7 +494,8 @@ async fn test_execute_large_result_has_warning() {
     let ws_addr = spawn_ws(state.clone()).await;
     spawn_large_result_plugin(ws_addr, &state).await;
 
-    let result = turbofig::run_execute(&state, None, None, "any code").await;
+    let result =
+        turbofig::run_execute(&state, &turbofig::CallCtx::default(), None, "any code").await;
     assert_eq!(
         result["ok"],
         serde_json::json!(true),
@@ -511,7 +520,13 @@ async fn test_execute_small_result_has_no_warning() {
     // spawn_design_plugin returns {"id": "1:5", "type": "FRAME"}, well under budget.
     spawn_design_plugin(ws_addr, &state).await;
 
-    let result = turbofig::run_execute(&state, None, None, "return figma.createFrame().id;").await;
+    let result = turbofig::run_execute(
+        &state,
+        &turbofig::CallCtx::default(),
+        None,
+        "return figma.createFrame().id;",
+    )
+    .await;
     assert_eq!(
         result["ok"],
         serde_json::json!(true),
@@ -530,7 +545,9 @@ async fn test_get_selection_depth_clamps_at_daemon() {
     let ws_addr = spawn_ws(state.clone()).await;
     spawn_echo_plugin(ws_addr, &state).await;
 
-    let result = turbofig::run_get_selection(&state, None, None, None, Some(99)).await;
+    let result =
+        turbofig::run_get_selection(&state, &turbofig::CallCtx::default(), None, None, Some(99))
+            .await;
     assert_eq!(
         result["ok"],
         serde_json::json!(true),
@@ -598,7 +615,8 @@ async fn test_get_selection_large_result_has_warning() {
     let ws_addr = spawn_ws(state.clone()).await;
     spawn_large_selection_plugin(ws_addr, &state).await;
 
-    let result = turbofig::run_get_selection(&state, None, None, None, None).await;
+    let result =
+        turbofig::run_get_selection(&state, &turbofig::CallCtx::default(), None, None, None).await;
     assert_eq!(
         result["ok"],
         serde_json::json!(true),
@@ -623,7 +641,8 @@ async fn test_get_selection_small_result_has_no_warning() {
     // spawn_design_plugin returns a single small item - well under the 20 000-byte budget.
     spawn_design_plugin(ws_addr, &state).await;
 
-    let result = turbofig::run_get_selection(&state, None, None, None, None).await;
+    let result =
+        turbofig::run_get_selection(&state, &turbofig::CallCtx::default(), None, None, None).await;
     assert_eq!(
         result["ok"],
         serde_json::json!(true),
@@ -685,8 +704,18 @@ async fn test_screenshot_inline_large_has_warning() {
     let ws_addr = spawn_ws(state.clone()).await;
     spawn_large_screenshot_plugin(ws_addr, &state).await;
 
-    let result =
-        turbofig::run_screenshot(&state, None, None, 1.0, None, "inline", None, 1200, false).await;
+    let result = turbofig::run_screenshot(
+        &state,
+        &turbofig::CallCtx::default(),
+        None,
+        1.0,
+        None,
+        "inline",
+        None,
+        1200,
+        false,
+    )
+    .await;
     assert_eq!(
         result["ok"],
         serde_json::json!(true),
@@ -711,8 +740,18 @@ async fn test_screenshot_inline_small_has_no_warning() {
     // spawn_design_plugin returns "aGVsbG8=" (b"hello" base64) - well under budget.
     spawn_design_plugin(ws_addr, &state).await;
 
-    let result =
-        turbofig::run_screenshot(&state, None, None, 1.0, None, "inline", None, 1200, false).await;
+    let result = turbofig::run_screenshot(
+        &state,
+        &turbofig::CallCtx::default(),
+        None,
+        1.0,
+        None,
+        "inline",
+        None,
+        1200,
+        false,
+    )
+    .await;
     assert_eq!(
         result["ok"],
         serde_json::json!(true),

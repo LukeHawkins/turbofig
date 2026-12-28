@@ -229,6 +229,7 @@ fn main() {
     if let Some(Command::Js {
         file,
         shot,
+        timeout,
         dir,
         guide,
     }) = &cli.command
@@ -237,6 +238,7 @@ fn main() {
             file.as_deref(),
             shot.is_some(),
             shot.flatten(),
+            *timeout,
             dir.as_deref(),
             *guide,
         ));

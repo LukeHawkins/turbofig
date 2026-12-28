@@ -90,6 +90,37 @@ mod tests {
     }
 
     #[test]
+    fn parses_execute_with_timeout_ms() {
+        match Job::parse(&json!({"op": "execute", "code": "1", "timeoutMs": 90000})).unwrap() {
+            Job::Execute(p) => assert_eq!(p.timeout_ms, Some(90_000)),
+            _ => panic!("expected Execute"),
+        }
+        match Job::parse(&json!({"op": "screenshot", "timeoutMs": 5000})).unwrap() {
+            Job::Screenshot(p) => assert_eq!(p.timeout_ms, Some(5_000)),
+            _ => panic!("expected Screenshot"),
+        }
+        match Job::parse(&json!({"op": "execute", "code": "1"})).unwrap() {
+            Job::Execute(p) => assert_eq!(p.timeout_ms, None),
+            _ => panic!("expected Execute"),
+        }
+    }
+
+    #[test]
+    fn rejects_a_non_numeric_timeout_ms() {
+        for bad in [json!("30000"), json!(-1), json!(1.5)] {
+            let job = json!({"op": "execute", "code": "1", "timeoutMs": bad});
+            assert!(Job::parse(&job).is_err(), "{job}");
+        }
+    }
+
+    #[test]
+    fn a_job_without_a_timeout_serializes_without_the_field() {
+        let job = Job::parse(&json!({"op": "execute", "code": "1"})).unwrap();
+        let text = serde_json::to_string(&job).unwrap();
+        assert!(!text.contains("timeoutMs"), "{text}");
+    }
+
+    #[test]
     fn rejects_execute_without_code() {
         assert!(Job::parse(&json!({"op": "execute"})).is_err());
     }

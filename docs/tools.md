@@ -7,9 +7,9 @@ same 4 operations as tools (see [MCP setup](mcp-clients.md)).
 
 | Operation | File bridge (default) | MCP tool | What it does |
 |---|---|---|---|
-| execute | `turbofig js <<'EOF'` … `EOF` | `turbofig_execute` | Runs arbitrary Figma Plugin API JavaScript in the connected file and returns its result |
+| execute | `turbofig js <<'EOF'` … `EOF` | `turbofig_execute` | Runs arbitrary Figma Plugin API JavaScript in the connected file and returns its result. Optional `timeoutMs` (1000 to 600000, default 30000) sets the run budget of one call |
 | get_selection | `{"op":"get_selection"}` on stdin | `turbofig_get_selection` | Returns the current selection as a compact, shaped object |
-| screenshot | `turbofig js --shot` (with a job), or `{"op":"screenshot"}` | `turbofig_screenshot` | Exports a PNG of a given node, or the first selected node if none is given, 800 px by default |
+| screenshot | `turbofig js --shot` (with a job), or `{"op":"screenshot"}` | `turbofig_screenshot` | Exports a PNG of a given node, or the first selected node if none is given, 800 px by default. Optional `timeoutMs` as for execute |
 | status | `{"op":"status"}` on stdin | `turbofig_status` | Returns connection state for the daemon and the connected plugins |
 
 Every operation takes an optional file key (`--file KEY`, or `fileKey` over

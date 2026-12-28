@@ -2,6 +2,7 @@
 
 use crate::image;
 use crate::ops::budget::{inline_screenshot_warning, with_warning};
+use crate::ops::{budget_ms, CallCtx};
 use crate::plugin_call::{
     busy_json, call_plugin, idempotency_error_json, plugin_disconnected_json, CallOutcome,
 };
@@ -36,7 +37,7 @@ const MAX_SCALE: f64 = 4.0;
 #[allow(clippy::too_many_arguments)]
 pub async fn run_screenshot(
     state: &Arc<AppState>,
-    session_id: Option<&str>,
+    ctx: &CallCtx<'_>,
     file_key: Option<&str>,
     scale: f64,
     node_id: Option<&str>,
@@ -45,6 +46,7 @@ pub async fn run_screenshot(
     max_dim: u32,
     full_res: bool,
 ) -> Value {
+    let session_id = ctx.session_id;
     let (conn_id, tx, _, _) = match resolve_route_graced(state, session_id, file_key).await {
         Ok(r) => r,
         Err(e) => return route_error_to_json(e),
@@ -56,11 +58,18 @@ pub async fn run_screenshot(
     };
 
     let scale = scale.clamp(MIN_SCALE, MAX_SCALE);
-    let timeout_ms = state.request_timeout.as_millis().min(u128::from(u64::MAX)) as u64;
+    let budget = ctx.run_budget(state.request_timeout);
     let max_dim = max_dim.max(1);
-    let request = screenshot_frame(scale, node_id, session_id, timeout_ms, max_dim, full_res);
+    let request = screenshot_frame(
+        scale,
+        node_id,
+        session_id,
+        budget_ms(budget),
+        max_dim,
+        full_res,
+    );
 
-    let (id, outcome) = call_plugin(state, conn_id, &tx, request, state.request_timeout).await;
+    let (id, outcome) = call_plugin(state, conn_id, &tx, request, budget).await;
 
     let reply = match outcome {
         CallOutcome::Reply(reply) => reply,
@@ -257,6 +266,32 @@ async fn write_unique(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn per_call_timeout_reaches_the_plugin_and_is_clamped() {
+        use std::time::Duration;
+        for (asked, sent) in [(None, 500), (Some(9_000), 9_000), (Some(5), 1_000)] {
+            let state = Arc::new(AppState::with_timeout(Duration::from_millis(500)));
+            let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+            let conn = state.add_connection(tx);
+            state.set_connection_info(conn, "fk1".to_owned(), "File 1".to_owned());
+            let state2 = state.clone();
+            let plugin = tokio::spawn(async move {
+                let msg = rx.recv().await.expect("frame");
+                let req: Value = serde_json::from_str(&msg).expect("frame json");
+                let id = req["requestId"].as_u64().expect("requestId");
+                state2.resolve(id, conn, json!({"ok": false, "error": "stop"}));
+                req
+            });
+            let ctx = CallCtx {
+                timeout: asked.map(Duration::from_millis),
+                ..Default::default()
+            };
+            let _ = run_screenshot(&state, &ctx, None, 1.0, None, "file", None, 800, false).await;
+            let frame = plugin.await.expect("plugin task");
+            assert_eq!(frame["timeoutMs"], json!(sent), "{asked:?}");
+        }
+    }
 
     #[test]
     fn frame_carries_max_dim_by_default() {

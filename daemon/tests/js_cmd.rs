@@ -987,3 +987,89 @@ async fn js_never_asks_the_same_old_daemon_build_twice() {
     assert_eq!(read_lock_info(home.path())["pid"].as_u64(), Some(pid));
     let _ = again.kill().await;
 }
+
+/// A stand-in daemon like `fake_inbox_server`, but it also records every job
+/// it reads.
+fn recording_inbox_server(
+    home: &Path,
+) -> (
+    std::sync::Arc<std::sync::atomic::AtomicBool>,
+    std::sync::Arc<std::sync::Mutex<Vec<Value>>>,
+    std::thread::JoinHandle<()>,
+) {
+    let inbox = home.join("inbox");
+    let outbox = home.join("outbox");
+    std::fs::create_dir_all(&inbox).unwrap();
+    std::fs::create_dir_all(&outbox).unwrap();
+    let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let handle = {
+        let (stop, seen) = (stop.clone(), seen.clone());
+        std::thread::spawn(move || {
+            while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                for e in std::fs::read_dir(&inbox).unwrap().flatten() {
+                    let name = e.file_name().to_string_lossy().into_owned();
+                    if let Some(id) = name.strip_suffix(".json") {
+                        let bytes = std::fs::read(e.path()).unwrap();
+                        let _ = std::fs::remove_file(e.path());
+                        seen.lock()
+                            .unwrap()
+                            .push(serde_json::from_slice(&bytes).unwrap());
+                        std::fs::write(outbox.join(format!("{id}.json")), "{\"ok\":true}").unwrap();
+                    }
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        })
+    };
+    (stop, seen, handle)
+}
+
+/// Runs `turbofig js` against a recording stand-in daemon and returns the
+/// one job it wrote.
+async fn job_seen_by_js(args: &[&str], stdin: &str) -> Value {
+    let _serial = common::serial_process_test().await;
+    let home = tempfile::tempdir().expect("temp home");
+    let (mcp_port, ws_port) = common::free_port_pair();
+    let _listener = std::net::TcpListener::bind(("127.0.0.1", mcp_port)).unwrap();
+    std::fs::write(
+        home.path().join("daemon.lock"),
+        format!(
+            "{{\"pid\":{},\"requestTimeoutMs\":30000,\"locked\":false}}\n",
+            std::process::id()
+        ),
+    )
+    .unwrap();
+    let (stop, seen, fake) = recording_inbox_server(home.path());
+    let (status, stdout, stderr) = run_js(home.path(), mcp_port, ws_port, args, stdin).await;
+    stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    fake.join().unwrap();
+    assert!(status.success(), "{stdout} {stderr}");
+    let jobs = seen.lock().unwrap();
+    assert_eq!(jobs.len(), 1, "{jobs:?}");
+    jobs[0].clone()
+}
+
+#[tokio::test]
+async fn timeout_flag_sets_the_job_field_and_extends_the_wait() {
+    let job = job_seen_by_js(&["--timeout", "90"], "return 1;").await;
+    assert_eq!(job["timeoutMs"], json!(90_000), "{job}");
+    // The wait length is proved by `result_wait` unit tests; here the run
+    // must also succeed when the budget is above the lock's 30 s.
+}
+
+#[tokio::test]
+async fn a_timeout_in_the_job_json_wins_over_the_flag() {
+    let job = job_seen_by_js(
+        &["--timeout", "90"],
+        "{\"op\":\"execute\",\"code\":\"1\",\"timeoutMs\":12000}",
+    )
+    .await;
+    assert_eq!(job["timeoutMs"], json!(12_000), "{job}");
+}
+
+#[tokio::test]
+async fn no_timeout_flag_leaves_the_job_without_the_field() {
+    let job = job_seen_by_js(&[], "return 1;").await;
+    assert!(job.get("timeoutMs").is_none(), "{job}");
+}

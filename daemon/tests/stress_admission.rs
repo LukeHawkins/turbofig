@@ -150,7 +150,7 @@ async fn six_concurrent_workers_retrying_on_busy_never_time_out_or_disconnect() 
                     );
                     let result = turbofig::run_execute(
                         &state,
-                        None,
+                        &turbofig::CallCtx::default(),
                         Some("stress-fk"),
                         "return 'ping';",
                     )

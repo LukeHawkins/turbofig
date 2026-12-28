@@ -190,8 +190,24 @@ async fn test_concurrent_routing_no_cross_talk() {
     let state1 = state.clone();
     let state2 = state.clone();
     let (result1, result2) = tokio::join!(
-        async move { turbofig::run_execute(&state1, None, Some("fk1"), "return 1;").await },
-        async move { turbofig::run_execute(&state2, None, Some("fk2"), "return 1;").await },
+        async move {
+            turbofig::run_execute(
+                &state1,
+                &turbofig::CallCtx::default(),
+                Some("fk1"),
+                "return 1;",
+            )
+            .await
+        },
+        async move {
+            turbofig::run_execute(
+                &state2,
+                &turbofig::CallCtx::default(),
+                Some("fk2"),
+                "return 1;",
+            )
+            .await
+        },
     );
 
     // Each result must come from its own plugin.
@@ -260,7 +276,13 @@ async fn test_fk2_survives_fk1_close() {
     );
 
     // run_execute targeting fk2 must still succeed.
-    let result = turbofig::run_execute(&state, None, Some("fk2"), "return 1;").await;
+    let result = turbofig::run_execute(
+        &state,
+        &turbofig::CallCtx::default(),
+        Some("fk2"),
+        "return 1;",
+    )
+    .await;
     assert_eq!(
         result["ok"],
         serde_json::json!(true),
@@ -322,8 +344,24 @@ async fn test_timeout_isolation_two_connections() {
     let state1 = state.clone();
     let state2 = state.clone();
     let (result_fk1, result_fk2) = tokio::join!(
-        async move { turbofig::run_execute(&state1, None, Some("fk1"), "return 1;").await },
-        async move { turbofig::run_execute(&state2, None, Some("fk2"), "return 1;").await },
+        async move {
+            turbofig::run_execute(
+                &state1,
+                &turbofig::CallCtx::default(),
+                Some("fk1"),
+                "return 1;",
+            )
+            .await
+        },
+        async move {
+            turbofig::run_execute(
+                &state2,
+                &turbofig::CallCtx::default(),
+                Some("fk2"),
+                "return 1;",
+            )
+            .await
+        },
     );
 
     // fk1 must time out. A silent plugin never sends STARTED either, so the

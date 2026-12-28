@@ -60,7 +60,7 @@ pub use embedded::{
     embedded_plugin, ui_html_contains_a_real_token, ui_html_has_placeholder, EmbeddedPlugin,
 };
 pub use mcp::{build_router, serve, serve_with_state, HELP_TEXT};
-pub use ops::{run_execute, run_get_selection, run_screenshot, run_status};
+pub use ops::{run_execute, run_get_selection, run_screenshot, run_status, CallCtx};
 pub use plugin_files::{plugin_files_outdated, write_plugin_files};
 pub use secure_fs::{
     clear_stop_marker, exit_code_for_error, is_refusal, lock_bridge_dir, refresh_lock_info,

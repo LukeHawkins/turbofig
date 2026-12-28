@@ -41,7 +41,7 @@ fn request_timeout_or(raw: Option<&str>, default_ms: u64) -> Duration {
 /// almost immediately instead of waiting. 600000 ms is far below that limit
 /// and is already an unreasonably long single-call wait, so this clamp can
 /// never be the thing standing between a real caller and a real answer.
-const MAX_REQUEST_TIMEOUT_MS: u64 = 600_000;
+pub(crate) const MAX_REQUEST_TIMEOUT_MS: u64 = 600_000;
 
 /// Clamp a request timeout to `MAX_REQUEST_TIMEOUT_MS`, logging a warning
 /// when the clamp actually changes the value. Split out from

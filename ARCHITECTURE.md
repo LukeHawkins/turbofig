@@ -123,11 +123,11 @@ The plugin dispatches on a `{type}` field in each message:
 | `STATUS` | daemon to plugin | Liveness ping carrying a `requestId`; bypasses the job queue |
 | `RESULT` | plugin to daemon | Reply carrying the matching `requestId` |
 | `STARTED` | plugin to daemon | Sent the moment a queued job is dequeued and begins running (not when the frame arrives); lets a later timeout or disconnect be reported as "not_started" (safe to retry) or "started_unknown" (may have run) instead of always warning of a possible duplicate mutation |
-| `EXECUTE` | daemon to plugin | Run arbitrary Figma Plugin API JS; queued. Carries `timeoutMs`: the plugin must stop waiting and reply `ok:false` at that point; the daemon itself waits `timeoutMs + 1000ms` |
+| `EXECUTE` | daemon to plugin | Run arbitrary Figma Plugin API JS; queued. Carries `timeoutMs`: the plugin must stop waiting and reply `ok:false` at that point; the daemon itself waits `timeoutMs + 1000ms`. The caller may set a per-call `timeoutMs` (daemon-side param of `execute` and `screenshot`, clamped 1000 to 600000); it replaces `TURBOFIG_REQUEST_TIMEOUT_MS` for that one job |
 | `GET_SELECTION` | daemon to plugin | Return compact selection info; queued. Carries `timeoutMs`, raced the same way as `EXECUTE` |
 | `CHALLENGE` | daemon to plugin | Sent right after a `?nonce=` upgrade: the daemon's nonce and its HMAC proof for the plugin's nonce. The plugin closes the socket if the proof is wrong |
 | `AUTH` | plugin to daemon | The plugin's answer: its HMAC proof for the daemon's nonce. The daemon closes the socket on a wrong proof, a different first frame, or 2 s of silence |
-| `SCREENSHOT` | daemon to plugin | Export PNG; queued. Carries `timeoutMs`, raced the same way as `EXECUTE`. An optional `maxDim` (px, longest edge) makes the plugin cap its export scale, so the daemon rarely decodes or resizes |
+| `SCREENSHOT` | daemon to plugin | Export PNG; queued. Carries `timeoutMs`, raced the same way as `EXECUTE` (the per-call `timeoutMs` applies here too, with no extra grace). An optional `maxDim` (px, longest edge) makes the plugin cap its export scale, so the daemon rarely decodes or resizes |
 
 This dispatch table is hybrid-ready. A community-safe command vocabulary is additive: add new types without reworking the existing structure.
 
@@ -741,7 +741,7 @@ name the real inbox/outbox paths even under a custom
 |---|---|---|
 | `TURBOFIG_MCP_PORT` | 18846 | HTTP MCP port |
 | `TURBOFIG_WS_PORT` | 18847 | Plugin WebSocket port |
-| `TURBOFIG_REQUEST_TIMEOUT_MS` | 30000 | Wait for a plugin reply before returning a timeout result. Clamped to 600000 (10 min); a larger value is logged and clamped, since it would otherwise overflow a JS `setTimeout` on the plugin side |
+| `TURBOFIG_REQUEST_TIMEOUT_MS` | 30000 | Wait for a plugin reply before returning a timeout result. Clamped to 600000 (10 min); a larger value is logged and clamped, since it would otherwise overflow a JS `setTimeout` on the plugin side. The default run budget: one `execute` or `screenshot` call may set its own with `timeoutMs` (MCP param, `POST /job`, bridge job) or `turbofig js --timeout <seconds>` (1 to 600), clamped 1000 to 600000 ms. `turbofig js` waits that budget + 1 s grace + 5 s margin |
 | `TURBOFIG_MAX_INFLIGHT` | 4 | Per-connection admission-control cap for `EXECUTE`/`SCREENSHOT` jobs (clamped 1-32). A job beyond the cap gets an immediate `busy` error instead of queueing; see `state::try_admit` |
 | `TURBOFIG_BRIDGE_DIR` | `~/.turbofig` | File bridge inbox and outbox root |
 | `TURBOFIG_SUPERVISED` | unset | Set by the launchd plist `turbofig autostart on` writes; marks the launchd-supervised daemon: `/control restart` and a failed in-place `exec` exit 75 so launchd restarts it |

@@ -3,7 +3,7 @@
 //! `/control`, plus Origin and Host validation).
 
 use crate::bridge::{job::Job, process_job};
-use crate::ops::{run_execute, run_get_selection, run_screenshot, run_status};
+use crate::ops::{run_execute, run_get_selection, run_screenshot, run_status, CallCtx};
 use crate::state::AppState;
 use rmcp::{
     handler::server::tool::Extension,
@@ -97,6 +97,9 @@ pub(crate) struct ExecuteParams {
     #[serde(rename = "fileKey", default)]
     #[schemars(description = "File key; omit when one file is open")]
     pub(crate) file_key: Option<String>,
+    #[serde(rename = "timeoutMs", default, skip_serializing_if = "Option::is_none")]
+    #[schemars(description = "run budget ms, 1000-600000; default 30000")]
+    pub(crate) timeout_ms: Option<u64>,
 }
 
 /// Parameters for the turbofig_screenshot tool.
@@ -122,6 +125,9 @@ pub(crate) struct ScreenshotParams {
     #[serde(rename = "fullRes", default)]
     #[schemars(description = "Skip the maxDim downscale")]
     pub(crate) full_res: bool,
+    #[serde(rename = "timeoutMs", default, skip_serializing_if = "Option::is_none")]
+    #[schemars(description = "run budget ms, 1000-600000; default 30000")]
+    pub(crate) timeout_ms: Option<u64>,
 }
 
 fn default_screenshot_scale() -> f64 {
@@ -182,12 +188,21 @@ impl TurbofigHandler {
     )]
     async fn turbofig_execute(
         &self,
-        Parameters(ExecuteParams { code, file_key }): Parameters<ExecuteParams>,
+        Parameters(ExecuteParams {
+            code,
+            file_key,
+            timeout_ms,
+        }): Parameters<ExecuteParams>,
         Extension(parts): Extension<http::request::Parts>,
     ) -> Result<CallToolResult, McpError> {
         let _job = self.state.begin_job();
         let session_id = session_id_from_parts(&parts);
-        let value = run_execute(&self.state, session_id, file_key.as_deref(), &code).await;
+        let ctx = CallCtx {
+            session_id,
+            timeout: timeout_ms.map(Duration::from_millis),
+            ..Default::default()
+        };
+        let value = run_execute(&self.state, &ctx, file_key.as_deref(), &code).await;
         Ok(call_tool_result(value))
     }
 
@@ -208,10 +223,13 @@ impl TurbofigHandler {
         Extension(parts): Extension<http::request::Parts>,
     ) -> Result<CallToolResult, McpError> {
         let _job = self.state.begin_job();
-        let session_id = session_id_from_parts(&parts);
+        let ctx = CallCtx {
+            session_id: session_id_from_parts(&parts),
+            ..Default::default()
+        };
         let value = run_get_selection(
             &self.state,
-            session_id,
+            &ctx,
             file_key.as_deref(),
             fields.as_deref(),
             depth,
@@ -234,14 +252,19 @@ impl TurbofigHandler {
             file_key,
             max_dim,
             full_res,
+            timeout_ms,
         }): Parameters<ScreenshotParams>,
         Extension(parts): Extension<http::request::Parts>,
     ) -> Result<CallToolResult, McpError> {
         let _job = self.state.begin_job();
-        let session_id = session_id_from_parts(&parts);
+        let ctx = CallCtx {
+            session_id: session_id_from_parts(&parts),
+            timeout: timeout_ms.map(Duration::from_millis),
+            ..Default::default()
+        };
         let value = run_screenshot(
             &self.state,
-            session_id,
+            &ctx,
             file_key.as_deref(),
             scale,
             node_id.as_deref(),

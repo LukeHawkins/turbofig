@@ -7,7 +7,7 @@ an absent, unparsable, or zero value.
 |---|---|---|
 | `TURBOFIG_MCP_PORT` | `18846` | HTTP MCP port |
 | `TURBOFIG_WS_PORT` | `18847` | Plugin WebSocket port |
-| `TURBOFIG_REQUEST_TIMEOUT_MS` | `30000` | Wait for a plugin reply before returning a timeout result. Clamped to `600000` |
+| `TURBOFIG_REQUEST_TIMEOUT_MS` | `30000` | Wait for a plugin reply before returning a timeout result. Clamped to `600000`. One `execute` or `screenshot` call can set its own run budget with `timeoutMs` or `turbofig js --timeout <seconds>` |
 | `TURBOFIG_BRIDGE_DIR` | `~/.turbofig` | File bridge home: the pairing token, the plugin files, and the inbox/outbox |
 
 **Startup refusals.** The daemon refuses to start when `TURBOFIG_BRIDGE_DIR`

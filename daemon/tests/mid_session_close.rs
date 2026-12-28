@@ -425,7 +425,10 @@ async fn test_fk1_close_does_not_disturb_session_b_paired_to_fk2() {
         // Force the session pairing without needing a real reply.
         turbofig::run_execute(
             &state_clone,
-            Some(&session_a_clone),
+            &turbofig::CallCtx {
+                session_id: Some(&session_a_clone),
+                ..Default::default()
+            },
             Some("fk1"),
             "return 1;",
         )

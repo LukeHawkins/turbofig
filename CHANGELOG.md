@@ -7,6 +7,13 @@ Releases are listed below, newest first. Unreleased changes go under [Unreleased
 
 ## [Unreleased]
 
+### Added
+
+- A per-call run budget. `execute` and `screenshot` take an optional `timeoutMs`
+  (1000 to 600000, default 30000) on MCP, `POST /job` and the file bridge.
+  `turbofig js --timeout <seconds>` (1 to 600) sets it from the command line.
+  A job that needs more than 30 s no longer needs a daemon-wide setting.
+
 ## [0.2.2] - 2026-11-30
 
 ### Changed

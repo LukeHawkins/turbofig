@@ -84,12 +84,20 @@ pub enum Command {
             value_parser = clap::value_parser!(u32).range(1..=16384)
         )]
         shot: Option<Option<u32>>,
+        /// Run budget of this job in seconds (1 to 600). Default: the daemon's
+        /// request timeout (30 s). A `timeoutMs` in the job JSON wins.
+        #[arg(
+            long,
+            value_name = "SECONDS",
+            value_parser = clap::value_parser!(u64).range(1..=600)
+        )]
+        timeout: Option<u64>,
         /// Use this bridge folder (wins over TURBOFIG_BRIDGE_DIR and the default).
         #[arg(long)]
         dir: Option<String>,
         /// Print the agent guide (live version, binary, bridge folder and
         /// connected files) and exit. Reads no stdin.
-        #[arg(long, conflicts_with_all = ["file", "shot"])]
+        #[arg(long, conflicts_with_all = ["file", "shot", "timeout"])]
         guide: bool,
     },
     /// Assemble (or refresh) the macOS app bundle. Manual-testing surface
@@ -1737,6 +1745,33 @@ mod shot_flag_tests {
         assert_eq!(shot_of(&["--shot"]).unwrap(), Some(None));
         assert_eq!(shot_of(&["--shot=1200"]).unwrap(), Some(Some(1200)));
         assert_eq!(shot_of(&["--shot", "--file", "k"]).unwrap(), Some(None));
+    }
+
+    fn timeout_of(args: &[&str]) -> Result<Option<u64>, clap::Error> {
+        let mut v = vec!["turbofig", "js"];
+        v.extend_from_slice(args);
+        match Cli::try_parse_from(v)?.command {
+            Some(Command::Js { timeout, .. }) => Ok(timeout),
+            other => panic!("expected js, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn timeout_flag_forms_and_range() {
+        assert_eq!(timeout_of(&[]).unwrap(), None);
+        assert_eq!(timeout_of(&["--timeout", "90"]).unwrap(), Some(90));
+        assert_eq!(timeout_of(&["--timeout=600"]).unwrap(), Some(600));
+        assert_eq!(timeout_of(&["--timeout", "1", "--shot"]).unwrap(), Some(1));
+        for bad in [
+            "--timeout=0",
+            "--timeout=601",
+            "--timeout=-1",
+            "--timeout=abc",
+        ] {
+            assert_eq!(timeout_of(&[bad]).unwrap_err().exit_code(), 2, "{bad}");
+        }
+        assert!(timeout_of(&["--timeout"]).is_err());
+        assert!(timeout_of(&["--guide", "--timeout", "5"]).is_err());
     }
 
     #[test]

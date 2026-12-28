@@ -1,6 +1,7 @@
 //! `turbofig_get_selection`: return the current Figma selection, shaped.
 
 use crate::ops::budget::{read_budget_warning, with_warning};
+use crate::ops::CallCtx;
 use crate::plugin_call::{
     call_plugin, idempotency_error_json, plugin_disconnected_json, CallOutcome,
 };
@@ -29,11 +30,12 @@ use std::sync::Arc;
 /// Reused by both `turbofig_get_selection` (MCP) and the filesystem bridge.
 pub async fn run_get_selection(
     state: &Arc<AppState>,
-    session_id: Option<&str>,
+    ctx: &CallCtx<'_>,
     file_key: Option<&str>,
     fields: Option<&[String]>,
     depth: Option<u32>,
 ) -> Value {
+    let session_id = ctx.session_id;
     let (conn_id, tx, _, _) = match resolve_route_graced(state, session_id, file_key).await {
         Ok(r) => r,
         Err(e) => return route_error_to_json(e),

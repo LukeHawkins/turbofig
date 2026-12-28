@@ -198,7 +198,13 @@ async fn legacy_token_with_the_correct_value_gets_only_a_welcome() {
     assert!(quiet.is_err(), "no frame may follow the WELCOME: {quiet:?}");
     assert!(state.list_connections().is_empty());
     // A job for that file finds no plugin at all.
-    let result = turbofig::run_execute(&state, None, Some("abc"), "return 1").await;
+    let result = turbofig::run_execute(
+        &state,
+        &turbofig::CallCtx::default(),
+        Some("abc"),
+        "return 1",
+    )
+    .await;
     assert_eq!(
         result["ok"], false,
         "no job may reach a compat socket: {result}"

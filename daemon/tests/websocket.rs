@@ -1252,7 +1252,7 @@ async fn test_run_screenshot_file_mode_writes_png() {
     let tmp = tempfile::tempdir().expect("create tempdir");
     let result = turbofig::run_screenshot(
         &state,
-        None,
+        &turbofig::CallCtx::default(),
         None,
         1.0,
         None,
@@ -1287,7 +1287,8 @@ async fn test_run_screenshot_file_mode_writes_png() {
 #[tokio::test]
 async fn test_turbofig_execute_no_plugin_returns_error() {
     let state = Arc::new(turbofig::AppState::new());
-    let value = turbofig::run_execute(&state, None, None, "return 1+1;").await;
+    let value =
+        turbofig::run_execute(&state, &turbofig::CallCtx::default(), None, "return 1+1;").await;
 
     assert_eq!(
         value["ok"],
@@ -1305,7 +1306,8 @@ async fn test_turbofig_execute_no_plugin_returns_error() {
 #[tokio::test]
 async fn test_run_get_selection_no_plugin_returns_error() {
     let state = Arc::new(turbofig::AppState::new());
-    let value = turbofig::run_get_selection(&state, None, None, None, None).await;
+    let value =
+        turbofig::run_get_selection(&state, &turbofig::CallCtx::default(), None, None, None).await;
     assert_eq!(value["ok"], serde_json::json!(false), "must be ok:false");
     assert_eq!(
         value["error"],
@@ -1318,8 +1320,18 @@ async fn test_run_get_selection_no_plugin_returns_error() {
 #[tokio::test]
 async fn test_run_screenshot_no_plugin_returns_error() {
     let state = Arc::new(turbofig::AppState::new());
-    let value =
-        turbofig::run_screenshot(&state, None, None, 1.0, None, "file", None, 1200, false).await;
+    let value = turbofig::run_screenshot(
+        &state,
+        &turbofig::CallCtx::default(),
+        None,
+        1.0,
+        None,
+        "file",
+        None,
+        1200,
+        false,
+    )
+    .await;
     assert_eq!(value["ok"], serde_json::json!(false), "must be ok:false");
     assert_eq!(
         value["error"],
@@ -1388,7 +1400,7 @@ async fn test_run_screenshot_invalid_base64_returns_error() {
     let tmp = tempfile::tempdir().expect("tempdir");
     let value = turbofig::run_screenshot(
         &state,
-        None,
+        &turbofig::CallCtx::default(),
         None,
         1.0,
         None,
@@ -1412,8 +1424,18 @@ async fn test_run_screenshot_file_mode_without_output_dir_returns_error() {
     let state = Arc::new(turbofig::AppState::new());
     spawn_screenshot_plugin(state.clone(), "aGVsbG8=").await;
 
-    let value =
-        turbofig::run_screenshot(&state, None, None, 1.0, None, "file", None, 1200, false).await;
+    let value = turbofig::run_screenshot(
+        &state,
+        &turbofig::CallCtx::default(),
+        None,
+        1.0,
+        None,
+        "file",
+        None,
+        1200,
+        false,
+    )
+    .await;
     assert_eq!(value["ok"], serde_json::json!(false), "must be ok:false");
     assert_eq!(
         value["error"],
@@ -1825,8 +1847,18 @@ async fn test_run_screenshot_real_png_is_downscaled() {
     });
 
     // Default: maxDim=800, fullRes=false. Longest edge 2000 -> scales to 800x400.
-    let result =
-        turbofig::run_screenshot(&state, None, None, 1.0, None, "inline", None, 800, false).await;
+    let result = turbofig::run_screenshot(
+        &state,
+        &turbofig::CallCtx::default(),
+        None,
+        1.0,
+        None,
+        "inline",
+        None,
+        800,
+        false,
+    )
+    .await;
     assert_eq!(
         result["ok"],
         serde_json::json!(true),
@@ -1850,8 +1882,18 @@ async fn test_run_screenshot_real_png_is_downscaled() {
     );
 
     // fullRes=true: no downscaling; original dims from the decoded image.
-    let result_full =
-        turbofig::run_screenshot(&state, None, None, 1.0, None, "inline", None, 1200, true).await;
+    let result_full = turbofig::run_screenshot(
+        &state,
+        &turbofig::CallCtx::default(),
+        None,
+        1.0,
+        None,
+        "inline",
+        None,
+        1200,
+        true,
+    )
+    .await;
     assert_eq!(
         result_full["ok"],
         serde_json::json!(true),

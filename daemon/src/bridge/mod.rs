@@ -38,6 +38,7 @@ const MAX_ID_BYTES: usize = 200;
 /// Just under the 32 MiB WebSocket frame cap, so every job that fits a frame still runs.
 pub(crate) const MAX_JOB_BYTES: u64 = 30 * 1024 * 1024;
 
+use crate::ops::CallCtx;
 use crate::state::AppState;
 use job::Job;
 use notify::{RecursiveMode, Watcher};
@@ -744,16 +745,24 @@ pub(crate) async fn process_job(
     session_id: Option<&str>,
     output_dir: Option<&Path>,
 ) -> serde_json::Value {
+    let ctx = CallCtx {
+        session_id,
+        ..Default::default()
+    };
     match job {
         Job::Files => crate::ops::run_files(state).await,
         Job::Status(p) => crate::ops::run_status(state, session_id, p.file_key.as_deref()).await,
         Job::Execute(p) => {
-            crate::ops::run_execute(state, session_id, p.file_key.as_deref(), &p.code).await
+            let ctx = CallCtx {
+                timeout: p.timeout_ms.map(Duration::from_millis),
+                ..ctx
+            };
+            crate::ops::run_execute(state, &ctx, p.file_key.as_deref(), &p.code).await
         }
         Job::GetSelection(p) => {
             crate::ops::run_get_selection(
                 state,
-                session_id,
+                &ctx,
                 p.file_key.as_deref(),
                 p.fields.as_deref(),
                 p.depth,
@@ -761,9 +770,13 @@ pub(crate) async fn process_job(
             .await
         }
         Job::Screenshot(p) => {
+            let ctx = CallCtx {
+                timeout: p.timeout_ms.map(Duration::from_millis),
+                ..ctx
+            };
             crate::ops::run_screenshot(
                 state,
-                session_id,
+                &ctx,
                 p.file_key.as_deref(),
                 p.scale,
                 p.node_id.as_deref(),
