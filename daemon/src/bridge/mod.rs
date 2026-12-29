@@ -752,7 +752,9 @@ pub(crate) async fn process_job(
     let session_id = ctx.session_id;
     match job {
         Job::Files => crate::ops::run_files(state).await,
-        Job::Status(p) => crate::ops::run_status(state, session_id, p.file_key.as_deref()).await,
+        Job::Status(p) => {
+            crate::ops::run_status(state, session_id, p.file_key.as_deref(), p.request_id).await
+        }
         Job::Execute(p) => {
             let ctx = CallCtx {
                 timeout: p.timeout_ms.map(Duration::from_millis),

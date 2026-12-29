@@ -24,6 +24,15 @@ Releases are listed below, newest first. Unreleased changes go under [Unreleased
   long a job waits in the daemon's queue (default 60 s). A job past it gets
   `not_started` with reason `max_wait`: it never ran.
 
+- Late results. When a write job ends `started_unknown`, the reply now carries
+  `requestId`, and the daemon keeps the job's real result when the plugin
+  sends it (`LATE_RESULT`). `status` with `requestId` (`{"op":"status","requestId":N}`
+  through `turbofig js`) returns `running`, `done` with the reply, or `unknown`.
+  The file's next write job waits until that result arrives (or at most 60 s),
+  so two writes never run at once after a timeout. An old plugin still works:
+  the wait then ends at the time limit. A read has no `requestId`: it is always
+  safe to retry. `jobs.log` marks such a job with `"hold":true`.
+
 ### Changed
 
 - The daemon sends one `execute` at a time per file and queues the rest,

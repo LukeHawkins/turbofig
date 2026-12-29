@@ -313,6 +313,14 @@ export interface ResultMessage {
   h?: number;
 }
 
+/**
+ * Sent by the plugin when an EXECUTE job ends after its deadline. The earlier
+ * RESULT said `started_unknown`; this one carries the job's real outcome with
+ * the same fields. The daemon keeps it for a lookup by `requestId` and ends
+ * its write hold on that file. An older daemon ignores the type.
+ */
+export type LateResultMessage = Omit<ResultMessage, "type"> & { type: "LATE_RESULT" };
+
 /** Liveness frame the daemon sends every 15 s. The UI never relays it. */
 export interface HeartbeatMessage {
   type: "HEARTBEAT";
@@ -471,6 +479,11 @@ export function buildResult(status: StatusMessage, fileKey: string, name: string
  */
 export function backoffDelayMs(attempt: number): number {
   return Math.min(500 * 2 ** Math.max(0, attempt), 2000);
+}
+
+/** Turns the real result of a job that outlived its deadline into a LATE_RESULT. */
+export function buildLateResult(msg: ResultMessage): LateResultMessage {
+  return { ...msg, type: "LATE_RESULT" };
 }
 
 /**

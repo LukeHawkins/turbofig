@@ -11,13 +11,13 @@
 //! send to `POST /job`, rather than hand-assembling the same `{"op":...}`
 //! shape as a second, driftable copy.
 
-use crate::mcp::{ExecuteParams, FileTargetParams, ScreenshotParams, SelectionParams};
+use crate::mcp::{ExecuteParams, ScreenshotParams, SelectionParams, StatusParams};
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Deserialize, Serialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
 pub(crate) enum Job {
-    Status(FileTargetParams),
+    Status(StatusParams),
     Execute(ExecuteParams),
     GetSelection(SelectionParams),
     Screenshot(ScreenshotParams),
@@ -67,6 +67,17 @@ mod tests {
     fn parses_status_job_with_no_file_key() {
         let job = Job::parse(&json!({"op": "status"})).expect("parse");
         assert!(matches!(job, Job::Status(_)));
+    }
+
+    #[test]
+    fn parses_status_job_with_a_request_id_and_keeps_it_out_of_a_plain_one() {
+        let job = Job::parse(&json!({"op": "status", "requestId": 42})).expect("parse");
+        let Job::Status(p) = job else {
+            panic!("expected Status");
+        };
+        assert_eq!(p.request_id, Some(42));
+        let plain = serde_json::to_value(Job::parse(&json!({"op": "status"})).unwrap()).unwrap();
+        assert_eq!(plain, json!({"op": "status", "fileKey": null}));
     }
 
     #[test]

@@ -10,6 +10,7 @@ import {
   buildExecuteError,
   buildExecuteSuccess,
   buildFileInfo,
+  buildLateResult,
   buildResult,
   buildScreenshot,
   buildSelection,
@@ -528,6 +529,7 @@ export function createDispatcher(
     requestId: number,
     deadline: number,
     job: () => Promise<ResultMessage>,
+    late: boolean,
   ): Promise<ResultMessage> {
     const remaining = deadline - Date.now();
     if (remaining <= 0) return queueExpiredResult(requestId);
@@ -542,20 +544,36 @@ export function createDispatcher(
     } catch {
       // Swallowed: see comment above.
     }
-    return Promise.race([job(), queueRunTimeout(requestId, remaining)]);
+    const running = job();
+    const winner = await Promise.race([
+      running.then((reply) => ({ timedOut: false, reply })),
+      queueRunTimeout(requestId, remaining).then((reply) => ({ timedOut: true, reply })),
+    ]);
+    if (winner.timedOut && late) {
+      // The deadline won, but the job keeps running. Send its real result as
+      // LATE_RESULT when it ends, so the caller can look it up instead of
+      // retrying. The daemon holds the file's write slot until it arrives.
+      running
+        .then((reply) => post(buildLateResult(capResultMessage(reply))))
+        .catch(() => {
+          // A failed post loses only this one late result.
+        });
+    }
+    return winner.reply;
   }
 
   function enqueue(
     requestId: number,
     timeoutMs: number | undefined,
     job: () => Promise<ResultMessage>,
+    late = false,
   ): void {
     const budget =
       typeof timeoutMs === "number" && timeoutMs > 0 ? timeoutMs : DEFAULT_QUEUE_TIMEOUT_MS;
     const deadline = Date.now() + clampTimeoutMs(budget);
     pendingJobs += 1;
     queueTail = queueTail
-      .then(() => runQueuedJob(requestId, deadline, job))
+      .then(() => runQueuedJob(requestId, deadline, job, late))
       .then((reply) => post(capResultMessage(reply)))
       .catch(() => {
         // A prior link's job or post threw: swallow it here so queueTail
@@ -587,7 +605,12 @@ export function createDispatcher(
       case "EXECUTE": {
         // Build the tf namespace bound to this live PluginAPI instance.
         const tf = createTf(figma);
-        enqueue(msg.requestId, msg.timeoutMs, () => handleExecute(figma, tf, msg));
+        // The dispatcher owns the only timeout race (runQueuedJob), so a job
+        // that outlives its deadline can still deliver its real result as
+        // LATE_RESULT. handleExecute's own race would resolve with a timeout
+        // reply and lose it.
+        const run: ExecuteMessage = { ...msg, timeoutMs: undefined };
+        enqueue(msg.requestId, msg.timeoutMs, () => handleExecute(figma, tf, run), true);
         break;
       }
       case "GET_SELECTION":

@@ -13,7 +13,7 @@
 //! call.
 //!
 //! `ProxyHandler` shares its tool names and parameter types with
-//! `mcp::TurbofigHandler` (the exact same `FileTargetParams`,
+//! `mcp::TurbofigHandler` (the exact same `StatusParams`,
 //! `ExecuteParams`, `SelectionParams`, `ScreenshotParams` structs, so the
 //! JSON Schemas are identical by construction) and its `Job`-to-
 //! `CallToolResult` mapping with the bridge (`bridge::job::Job`) and
@@ -32,7 +32,7 @@
 
 use crate::bridge::job::Job;
 use crate::mcp::{
-    call_tool_result, ExecuteParams, FileTargetParams, ScreenshotParams, SelectionParams,
+    call_tool_result, ExecuteParams, ScreenshotParams, SelectionParams, StatusParams,
 };
 use rmcp::{
     handler::server::wrapper::Parameters, model::*, tool, tool_handler, tool_router,
@@ -824,7 +824,7 @@ impl ProxyHandler {
     #[tool(description = "Return daemon status")]
     async fn turbofig_status(
         &self,
-        Parameters(params): Parameters<FileTargetParams>,
+        Parameters(params): Parameters<StatusParams>,
     ) -> Result<CallToolResult, McpError> {
         let value = self.run_job(Job::Status(params)).await;
         Ok(call_tool_result(value))
@@ -1013,7 +1013,7 @@ mod tests {
 mod client_trust_tests {
     use super::*;
     use crate::daemon_client::test_mock::{mock, Mode, TOKEN};
-    use crate::mcp::FileTargetParams;
+    use crate::mcp::StatusParams;
 
     fn handler(port: u16, home: &Path) -> ProxyHandler {
         ProxyHandler {
@@ -1026,7 +1026,10 @@ mod client_trust_tests {
     }
 
     fn status_job() -> Job {
-        Job::Status(FileTargetParams { file_key: None })
+        Job::Status(StatusParams {
+            file_key: None,
+            request_id: None,
+        })
     }
 
     /// A listener that fails the proof gets no token, and the job error

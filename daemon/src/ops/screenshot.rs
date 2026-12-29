@@ -5,7 +5,8 @@ use crate::ops::budget::{inline_screenshot_warning, with_warning};
 use crate::ops::span::JobSpan;
 use crate::ops::{budget_ms, CallCtx};
 use crate::plugin_call::{
-    busy_json, call_plugin, idempotency_error_json, plugin_disconnected_json, CallOutcome,
+    busy_json, call_plugin, idempotency_error_json, plugin_disconnected_json, plugin_error_json,
+    CallOutcome,
 };
 use crate::routing::{resolve_route_graced, route_error_to_json};
 use crate::state::{try_admit_read, AppState};
@@ -81,23 +82,13 @@ pub async fn run_screenshot(
 
         let reply = match outcome {
             CallOutcome::Reply(reply) => reply,
-            CallOutcome::Disconnected(started) => return idempotency_error_json(started),
+            CallOutcome::Disconnected(started) => return idempotency_error_json(started, None),
             CallOutcome::NotConnected => return plugin_disconnected_json(),
-            CallOutcome::TimedOut(started) => return idempotency_error_json(started),
+            CallOutcome::TimedOut(started) => return idempotency_error_json(started, None),
         };
 
         if !reply.get("ok").and_then(|v| v.as_bool()).unwrap_or(false) {
-            let error = reply
-                .get("error")
-                .and_then(|v| v.as_str())
-                .unwrap_or("screenshot failed")
-                .to_owned();
-            let code = reply
-                .get("code")
-                .and_then(|v| v.as_str())
-                .unwrap_or("script_error")
-                .to_owned();
-            return json!({"ok": false, "error": error, "code": code});
+            return plugin_error_json(&reply, "screenshot failed", None);
         }
         let Some(png_b64) = reply.get("png").and_then(|v| v.as_str()) else {
             return json!({"ok": false, "error": "screenshot failed"});

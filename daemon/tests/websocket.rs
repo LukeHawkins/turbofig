@@ -2231,7 +2231,7 @@ async fn test_turbofig_status_never_includes_the_token() {
     )
     .await;
 
-    let status = turbofig::run_status(&state, None, None).await;
+    let status = turbofig::run_status(&state, None, None, None).await;
     let status_str = status.to_string();
     assert!(
         !status_str.contains(&token),

@@ -56,6 +56,9 @@ pub struct JobRecord {
     pub in_bytes: u64,
     pub out_bytes: u64,
     pub img_bytes: u64,
+    /// The job ended `started_unknown`, so the file's write slot was held
+    /// after it. Written only when true.
+    pub hold: bool,
 }
 
 /// `s` as a JSON string, cut to `MAX_LABEL_CHARS` characters.
@@ -73,8 +76,9 @@ impl JobRecord {
             .as_deref()
             .map(|c| format!(",\"client\":{}", json_label(c)))
             .unwrap_or_default();
+        let hold = if self.hold { ",\"hold\":true" } else { "" };
         format!(
-            "{{\"ts\":{},\"op\":\"{}\",\"file\":{}{client},\"id\":{},\"queueMs\":{},\"runMs\":{},\"code\":{},\"inBytes\":{},\"outBytes\":{},\"imgBytes\":{}}}",
+            "{{\"ts\":{},\"op\":\"{}\",\"file\":{}{client},\"id\":{},\"queueMs\":{},\"runMs\":{},\"code\":{},\"inBytes\":{},\"outBytes\":{},\"imgBytes\":{}{hold}}}",
             self.ts,
             self.op,
             json_label(&self.file),
@@ -284,7 +288,20 @@ mod tests {
             in_bytes: 1840,
             out_bytes: 96,
             img_bytes: 0,
+            hold: false,
         }
+    }
+
+    #[test]
+    fn the_hold_key_appears_only_when_a_hold_started() {
+        let plain = rec("started_unknown").to_line();
+        assert!(!plain.contains("hold"), "{plain}");
+        let mut held = rec("started_unknown");
+        held.hold = true;
+        let line = held.to_line();
+        assert!(line.ends_with(",\"imgBytes\":0,\"hold\":true}"), "{line}");
+        let v: serde_json::Value = serde_json::from_str(&line).expect("valid json");
+        assert_eq!(v["hold"], true);
     }
 
     #[test]

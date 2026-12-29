@@ -38,13 +38,21 @@ pub(crate) enum CallOutcome {
 /// `ops::run_screenshot`, so a caller on any transport (MCP, `POST /job`, the
 /// filesystem bridge) sees the same wording and the same machine-readable
 /// `code` for the same situation.
-pub(crate) fn idempotency_error_json(started: bool) -> Value {
+///
+/// A write job's `started_unknown` reply carries `request_id`: the caller can
+/// ask `status` for the job's late result with it instead of retrying. A read
+/// passes `None`: it is always safe to retry, so it has no late result.
+pub(crate) fn idempotency_error_json(started: bool, request_id: Option<u64>) -> Value {
     if started {
-        serde_json::json!({
+        let mut v = serde_json::json!({
             "ok": false,
             "code": "started_unknown",
             "error": "started, may have run: check before retry"
-        })
+        });
+        if let Some(id) = request_id {
+            v["requestId"] = Value::from(id);
+        }
+        v
     } else {
         serde_json::json!({
             "ok": false,
@@ -52,6 +60,31 @@ pub(crate) fn idempotency_error_json(started: bool) -> Value {
             "error": "did not start, safe to retry"
         })
     }
+}
+
+/// Builds the caller-facing JSON for a plugin reply with `ok:false`: its
+/// `error` (or `default_error`) and `code` (default `script_error`). A
+/// `started_unknown` reply from the plugin also carries `request_id` when one
+/// is given, like the daemon's own `started_unknown` (see
+/// `idempotency_error_json`).
+pub(crate) fn plugin_error_json(
+    reply: &Value,
+    default_error: &str,
+    request_id: Option<u64>,
+) -> Value {
+    let error = reply
+        .get("error")
+        .and_then(Value::as_str)
+        .unwrap_or(default_error);
+    let code = reply
+        .get("code")
+        .and_then(Value::as_str)
+        .unwrap_or("script_error");
+    let mut v = serde_json::json!({"ok": false, "error": error, "code": code});
+    if let (true, Some(id)) = (code == "started_unknown", request_id) {
+        v["requestId"] = Value::from(id);
+    }
+    v
 }
 
 /// Builds the caller-facing JSON for `CallOutcome::NotConnected`: the
@@ -142,7 +175,15 @@ pub(crate) async fn call_plugin(
     mut request: Value,
     wait: Duration,
 ) -> (u64, CallOutcome) {
-    let Some((id, rx, started)) = state.register_pending_if_connected(conn_id) else {
+    // A write job (`EXECUTE`) may hold the file's write slot after a
+    // `started_unknown`, for as long as its run budget allows.
+    let hold_max = (request.get("type").and_then(Value::as_str) == Some("EXECUTE")).then(|| {
+        request
+            .get("timeoutMs")
+            .and_then(Value::as_u64)
+            .map_or(Duration::ZERO, Duration::from_millis)
+    });
+    let Some((id, rx, started)) = state.register_pending_kind(conn_id, hold_max) else {
         return (0, CallOutcome::NotConnected);
     };
     if let Some(obj) = request.as_object_mut() {
@@ -333,20 +374,52 @@ mod tests {
 
     #[test]
     fn idempotency_error_json_not_started_carries_the_not_started_code() {
-        let v = idempotency_error_json(false);
+        let v = idempotency_error_json(false, Some(5));
         assert_eq!(v["ok"], json!(false));
         assert_eq!(v["code"], json!("not_started"));
         assert_eq!(v["error"], json!("did not start, safe to retry"));
+        assert!(v.get("requestId").is_none(), "no id on a not_started reply");
+    }
+
+    #[test]
+    fn a_read_started_unknown_has_no_request_id() {
+        let v = idempotency_error_json(true, None);
+        assert_eq!(v["code"], json!("started_unknown"));
+        assert!(v.get("requestId").is_none());
+        let p = plugin_error_json(
+            &json!({"ok": false, "error": "slow", "code": "started_unknown"}),
+            "x",
+            None,
+        );
+        assert!(p.get("requestId").is_none());
     }
 
     #[test]
     fn idempotency_error_json_started_carries_the_started_unknown_code() {
-        let v = idempotency_error_json(true);
+        let v = idempotency_error_json(true, Some(42));
         assert_eq!(v["code"], json!("started_unknown"));
+        assert_eq!(v["requestId"], json!(42));
         assert_eq!(
             v["error"],
             json!("started, may have run: check before retry")
         );
+    }
+
+    #[test]
+    fn a_plugin_error_carries_the_request_id_only_for_started_unknown() {
+        let plain = plugin_error_json(&json!({"ok": false, "error": "boom"}), "x", Some(9));
+        assert_eq!(
+            plain,
+            json!({"ok": false, "error": "boom", "code": "script_error"})
+        );
+        let unknown = plugin_error_json(
+            &json!({"ok": false, "error": "late", "code": "started_unknown"}),
+            "x",
+            Some(9),
+        );
+        assert_eq!(unknown["requestId"], json!(9));
+        let default = plugin_error_json(&json!({"ok": false}), "eval failed", Some(9));
+        assert_eq!(default["error"], json!("eval failed"));
     }
 
     #[test]

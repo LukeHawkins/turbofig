@@ -42,6 +42,7 @@ mod daemon_auth;
 mod embedded;
 mod image;
 mod lane;
+mod late;
 mod listener;
 mod mcp;
 mod ops;

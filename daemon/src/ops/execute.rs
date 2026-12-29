@@ -5,8 +5,8 @@ use crate::ops::budget::{read_budget_warning, with_warning};
 use crate::ops::span::JobSpan;
 use crate::ops::{budget_ms, CallCtx};
 use crate::plugin_call::{
-    busy_json, call_plugin, idempotency_error_json, plugin_disconnected_json, refusal_json,
-    CallOutcome,
+    busy_json, call_plugin, idempotency_error_json, plugin_disconnected_json, plugin_error_json,
+    refusal_json, CallOutcome,
 };
 use crate::routing::{resolve_route_graced, route_error_to_json};
 use crate::state::{AppState, MAX_RETRY_AFTER_MS};
@@ -69,6 +69,28 @@ async fn call_with_stall_probe(
     call.await
 }
 
+/// Shapes a plugin reply to an `execute` job (a `RESULT`, or the `LATE_RESULT`
+/// of a job that ended after its deadline) into the caller-facing reply.
+/// Returns it with the serialized length of the result.
+///
+/// A success has `ok` and, unless the result is null, `result`, plus the
+/// size warning when the result is large. A failure has `ok`, `error` and
+/// `code`.
+pub(crate) fn execute_reply(reply: &Value) -> (Value, usize) {
+    if reply.get("ok").and_then(|v| v.as_bool()).unwrap_or(false) {
+        let result = reply.get("result").cloned().unwrap_or(Value::Null);
+        let len = serde_json::to_string(&result).map(|s| s.len()).unwrap_or(0);
+        let resp = if result.is_null() {
+            json!({"ok": true})
+        } else {
+            json!({"ok": true, "result": result})
+        };
+        (with_warning(resp, read_budget_warning(len)), len)
+    } else {
+        (plugin_error_json(reply, "eval failed", None), 0)
+    }
+}
+
 /// Send `code` to the target plugin and return the result as a JSON value.
 ///
 /// `ctx.timeout` sets this call's run budget (clamped to 1 s to 10 min); the
@@ -85,7 +107,9 @@ async fn call_with_stall_probe(
 ///   when it is `ok:false` (default `"script_error"` if the plugin sent none).
 /// Timeout or mid-call disconnect -> `code":"not_started"` when no STARTED
 ///   frame ever arrived for this job, `"started_unknown"` when one did (see
-///   `plugin_call::idempotency_error_json`).
+///   `plugin_call::idempotency_error_json`). A `started_unknown` reply carries
+///   the `requestId`. The job may still run, so the file's write slot is held
+///   until its late result, or a time limit (DECISIONS #58, `late.rs`).
 /// Queue answered without sending -> `code":"not_started"` with a `reason`
 ///   (`max_wait`, `lane_stalled`, `draining`), or `plugin_disconnected`
 ///   when the file closed (see `plugin_call::refusal_json`).
@@ -155,34 +179,23 @@ pub async fn run_execute(
 
     let reply = match outcome {
         CallOutcome::Reply(reply) => {
-            if reply.get("ok").and_then(|v| v.as_bool()).unwrap_or(false) {
-                let result = reply.get("result").cloned().unwrap_or(Value::Null);
-                let len = serde_json::to_string(&result).map(|s| s.len()).unwrap_or(0);
+            let (resp, len) = execute_reply(&reply);
+            if resp["ok"] == json!(true) {
                 span.set_out(len);
-                let resp = if result.is_null() {
-                    json!({"ok": true})
-                } else {
-                    json!({"ok": true, "result": result})
-                };
-                with_warning(resp, read_budget_warning(len))
+                resp
             } else {
-                let error = reply
-                    .get("error")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("eval failed")
-                    .to_owned();
-                let code = reply
-                    .get("code")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("script_error")
-                    .to_owned();
-                json!({"ok": false, "error": error, "code": code})
+                plugin_error_json(&reply, "eval failed", Some(id))
             }
         }
-        CallOutcome::Disconnected(started) => idempotency_error_json(started),
+        CallOutcome::Disconnected(started) => idempotency_error_json(started, Some(id)),
         CallOutcome::NotConnected => plugin_disconnected_json(),
-        CallOutcome::TimedOut(started) => idempotency_error_json(started),
+        CallOutcome::TimedOut(started) => idempotency_error_json(started, Some(id)),
     };
+    // A `started_unknown` job may still run: the daemon holds the file's write
+    // slot and keeps its late result (see `late.rs`). The log says so.
+    if reply.get("code") == Some(&json!("started_unknown")) {
+        span.set_hold();
+    }
     span.finish(&reply);
     reply
 }

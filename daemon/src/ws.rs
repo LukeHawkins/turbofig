@@ -318,6 +318,14 @@ fn dispatch(json: &Value, state: &Arc<AppState>, tx: &mpsc::UnboundedSender<Stri
                 state.resolve(id, conn_id, json.clone());
             }
         }
+        Some("LATE_RESULT") => {
+            // The real outcome of a job that ended after its deadline. It
+            // counts only from a connection on the job's own file and only
+            // for a job the daemon expects. An older plugin never sends it.
+            if let Some(id) = json.get("requestId").and_then(|v| v.as_u64()) {
+                state.late_result(id, conn_id, json);
+            }
+        }
         Some("STARTED") => {
             if let Some(id) = json.get("requestId").and_then(|v| v.as_u64()) {
                 // Same conn_id ownership check as RESULT: a STARTED claiming

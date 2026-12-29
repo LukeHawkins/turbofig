@@ -60,13 +60,19 @@ impl ReturnMode {
     }
 }
 
-/// Parameters for tools that take only an optional target file key.
-/// Used by turbofig_status only. turbofig_get_selection uses SelectionParams.
+/// Parameters for turbofig_status: an optional target file key, and an
+/// optional `requestId` to look up the late result of a job that ended
+/// `started_unknown`.
 #[derive(Debug, serde::Deserialize, serde::Serialize, schemars::JsonSchema)]
-pub(crate) struct FileTargetParams {
+pub(crate) struct StatusParams {
     #[serde(rename = "fileKey", default)]
     #[schemars(description = "File key; omit when one file is open")]
     pub(crate) file_key: Option<String>,
+    #[serde(rename = "requestId", default, skip_serializing_if = "Option::is_none")]
+    #[schemars(
+        description = "requestId of a started_unknown reply: return that job's late result"
+    )]
+    pub(crate) request_id: Option<u64>,
 }
 
 /// Parameters for turbofig_get_selection.
@@ -180,12 +186,15 @@ impl TurbofigHandler {
     #[tool(description = "Return daemon status")]
     async fn turbofig_status(
         &self,
-        Parameters(FileTargetParams { file_key }): Parameters<FileTargetParams>,
+        Parameters(StatusParams {
+            file_key,
+            request_id,
+        }): Parameters<StatusParams>,
         Extension(parts): Extension<http::request::Parts>,
     ) -> Result<CallToolResult, McpError> {
         let _job = self.state.begin_job();
         let session_id = session_id_from_parts(&parts);
-        let value = run_status(&self.state, session_id, file_key.as_deref()).await;
+        let value = run_status(&self.state, session_id, file_key.as_deref(), request_id).await;
         Ok(CallToolResult::success(vec![ContentBlock::text(
             value.to_string(),
         )]))

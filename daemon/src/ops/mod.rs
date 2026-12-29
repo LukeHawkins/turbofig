@@ -80,6 +80,7 @@ pub(crate) fn budget_ms(budget: Duration) -> u64 {
     budget.as_millis().min(u128::from(u64::MAX)) as u64
 }
 
+pub(crate) use execute::execute_reply;
 pub use execute::run_execute;
 pub use screenshot::run_screenshot;
 pub use selection::run_get_selection;

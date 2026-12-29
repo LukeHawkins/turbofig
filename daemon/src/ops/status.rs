@@ -43,7 +43,23 @@ pub async fn run_files(state: &Arc<AppState>) -> Value {
     json!({"ok": true, "plugins": state.named_connections_json()})
 }
 
+/// The late result of job `id`, from the daemon's own map: it sends nothing
+/// to any plugin. `running`: no result yet, the job may still run. `done`:
+/// the job's real reply, shaped like an `execute` reply. `unknown`: never
+/// recorded, or too old (a job that ended in time has no entry).
+fn job_lookup(state: &AppState, id: u64) -> Value {
+    use crate::late::Lookup;
+    match state.late.lookup(id) {
+        Lookup::Running => json!({"ok": true, "job": "running"}),
+        Lookup::Done(reply) => json!({"ok": true, "job": "done", "reply": reply}),
+        Lookup::Unknown => json!({"ok": true, "job": "unknown"}),
+    }
+}
+
 /// Run the status check and return a JSON value.
+///
+/// With a `request_id` it answers from the late-result map and sends nothing
+/// (see `job_lookup`).
 ///
 /// Resolves the target connection via session_id and file_key.
 /// - Resolved -> sends STATUS, awaits RESULT, returns the connected shape with
@@ -59,7 +75,11 @@ pub async fn run_status(
     state: &Arc<AppState>,
     session_id: Option<&str>,
     file_key: Option<&str>,
+    request_id: Option<u64>,
 ) -> Value {
+    if let Some(id) = request_id {
+        return job_lookup(state, id);
+    }
     let (conn_id, tx, fk, name) = match resolve_route_graced(state, session_id, file_key).await {
         Ok(r) => r,
         Err(RouteError::NoPlugin) => {
@@ -187,7 +207,7 @@ mod tests {
                 state2.resolve(id, conn, json!({"ok": true}));
             }
         });
-        run_status(&state, None, None).await
+        run_status(&state, None, None, None).await
     }
 
     #[tokio::test]
@@ -266,7 +286,7 @@ mod tests {
     #[tokio::test]
     async fn no_plugin_status_is_short_and_has_no_empty_fields() {
         let state = Arc::new(AppState::with_timeout(Duration::from_millis(50)));
-        let v = run_status(&state, None, None).await;
+        let v = run_status(&state, None, None, None).await;
         assert_eq!(
             v,
             json!({

@@ -4,7 +4,7 @@ use crate::ops::budget::{read_budget_warning, with_warning};
 use crate::ops::span::JobSpan;
 use crate::ops::CallCtx;
 use crate::plugin_call::{
-    call_plugin, idempotency_error_json, plugin_disconnected_json, CallOutcome,
+    call_plugin, idempotency_error_json, plugin_disconnected_json, plugin_error_json, CallOutcome,
 };
 use crate::routing::{resolve_route_graced, route_error_to_json};
 use crate::state::AppState;
@@ -75,22 +75,12 @@ pub async fn run_get_selection(
                 let resp = json!({"ok": true, "selection": selection});
                 with_warning(resp, read_budget_warning(len))
             } else {
-                let error = reply
-                    .get("error")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("get_selection failed")
-                    .to_owned();
-                let code = reply
-                    .get("code")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("script_error")
-                    .to_owned();
-                json!({"ok": false, "error": error, "code": code})
+                plugin_error_json(&reply, "get_selection failed", None)
             }
         }
-        CallOutcome::Disconnected(started) => idempotency_error_json(started),
+        CallOutcome::Disconnected(started) => idempotency_error_json(started, None),
         CallOutcome::NotConnected => plugin_disconnected_json(),
-        CallOutcome::TimedOut(started) => idempotency_error_json(started),
+        CallOutcome::TimedOut(started) => idempotency_error_json(started, None),
     };
     span.finish(&reply);
     reply

@@ -42,11 +42,13 @@ Errors carry a `code`:
 
 ```json
 {"ok":false,"code":"not_started","error":"did not start, safe to retry"}
-{"ok":false,"code":"started_unknown","error":"started, may have run: check before retry"}
+{"ok":false,"code":"started_unknown","error":"started, may have run: check before retry","requestId":812345}
 {"ok":false,"code":"not_started","reason":"max_wait","error":"waited 60 s in the queue; did not run; safe to retry"}
 {"ok":false,"code":"busy","error":"too many jobs in flight","queueDepth":3,"retryAfterMs":750}
 {"ok":false,"code":"invalid_job","error":"..."}
 ```
+
+A write job's `started_unknown` carries `requestId`. Send `{"op":"status","requestId":812345}` (or `turbofig_status` with `requestId`) to read its late result: `{"ok":true,"job":"running"}`, `{"ok":true,"job":"done","reply":{...}}` or `{"ok":true,"job":"unknown"}`. A read has no `requestId`: retry it.
 
 `invalid_job` means the daemon could not parse the job. Fix the JSON and send it again with a new id.
 

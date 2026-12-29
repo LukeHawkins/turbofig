@@ -21,6 +21,7 @@ struct Live {
     in_bytes: u64,
     out_bytes: u64,
     img_bytes: u64,
+    hold: bool,
 }
 
 pub(crate) struct JobSpan(Option<Live>);
@@ -56,6 +57,7 @@ impl JobSpan {
             in_bytes,
             out_bytes: 0,
             img_bytes: 0,
+            hold: false,
         }))
     }
 
@@ -81,6 +83,14 @@ impl JobSpan {
     pub(crate) fn set_img(&mut self, bytes: usize) {
         if let Some(l) = &mut self.0 {
             l.img_bytes = bytes as u64;
+        }
+    }
+
+    /// Marks that the job ended `started_unknown`, so the file's write slot
+    /// is held after it.
+    pub(crate) fn set_hold(&mut self) {
+        if let Some(l) = &mut self.0 {
+            l.hold = true;
         }
     }
 
@@ -119,6 +129,7 @@ fn emit(l: Live, code: &str) {
         in_bytes: l.in_bytes,
         out_bytes: l.out_bytes,
         img_bytes: l.img_bytes,
+        hold: l.hold,
     });
 }
 

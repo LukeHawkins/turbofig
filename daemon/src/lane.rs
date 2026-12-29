@@ -37,7 +37,25 @@ pub(crate) struct PendingEntry {
     pub registered_at: Instant,
     /// Set by a STARTED frame for this request.
     pub started: Arc<AtomicBool>,
+    /// `Some(longest hold)` for a write job (`EXECUTE`). When such a job ends
+    /// `started_unknown`, the file's write slot is held (see `Hold`).
+    pub hold_max: Option<Duration>,
     pub tx: oneshot::Sender<Value>,
+}
+
+/// Longest the write slot stays held after a `started_unknown` (the smaller
+/// of the job's run budget and this).
+pub(crate) const HOLD_CAP: Duration = Duration::from_secs(60);
+
+/// A hold on a file's write slot. A write job ended `started_unknown`, so it
+/// may still run in the plugin. No new write job is sent until the hold ends,
+/// which only `LATE_RESULT`, a late plain `RESULT` for `id`, or the hold's
+/// own time limit does (DECISIONS #58). A plugin whose main thread answers
+/// again does not end it: that proves nothing about the earlier job.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Hold {
+    /// The request id of the job that may still run.
+    pub id: u64,
 }
 
 /// Why a queued write job was answered without being sent. In every case
@@ -172,6 +190,9 @@ pub(crate) struct Lane {
     /// write jobs are refused at once and nothing is granted. Any frame
     /// from the plugin, or a new connection, clears it.
     pub stalled: bool,
+    /// Set after a write job ended `started_unknown`. While set, nothing is
+    /// granted and a new write job waits. See `Hold`.
+    pub hold: Option<Hold>,
     /// SCREENSHOT jobs admitted and not yet finished.
     pub reads_out: usize,
     /// When an admitted job last finished.
@@ -261,7 +282,7 @@ impl LaneCell {
 /// locked. Does nothing while the slot is taken, the lane is closed, or no
 /// connection is live (a reconnect gap): the waiters keep their place.
 pub(crate) fn pump(cell: &Arc<LaneCell>, lane: &mut Lane) {
-    if lane.closed || lane.write_busy || lane.stalled {
+    if lane.closed || lane.write_busy || lane.stalled || lane.hold.is_some() {
         return;
     }
     let Some((conn_id, tx)) = lane.conns.last().cloned() else {
@@ -286,6 +307,35 @@ pub(crate) fn pump(cell: &Arc<LaneCell>, lane: &mut Lane) {
             }
             Err(Grant::Fail(_)) => lane.write_busy = false,
         }
+    }
+}
+
+/// Holds `cell`'s write slot after job `id` ended `started_unknown`, for at
+/// most `max`. Call with the lane locked. The slot stays out of reach until
+/// `end_hold` runs for `id` (a late result) or the timer below fires. Needs a
+/// tokio runtime for the timer; with none (a sync unit test) the hold has no
+/// time limit.
+pub(crate) fn start_hold(cell: &Arc<LaneCell>, lane: &mut Lane, id: u64, max: Duration) {
+    lane.hold = Some(Hold { id });
+    if let Ok(rt) = tokio::runtime::Handle::try_current() {
+        let cell = cell.clone();
+        rt.spawn(async move {
+            tokio::time::sleep(max).await;
+            let mut lane = cell.lock();
+            end_hold(&cell, &mut lane, id);
+        });
+    }
+}
+
+/// Ends the hold when it belongs to job `id`, and hands the slot to the next
+/// waiter. Call with the lane locked. True when a hold ended.
+pub(crate) fn end_hold(cell: &Arc<LaneCell>, lane: &mut Lane, id: u64) -> bool {
+    if lane.hold.is_some_and(|h| h.id == id) {
+        lane.hold = None;
+        pump(cell, lane);
+        true
+    } else {
+        false
     }
 }
 
@@ -328,7 +378,7 @@ pub(crate) fn enter_write(cell: &Arc<LaneCell>, client: &str) -> Enter {
     if lane.stalled {
         return Enter::Refused(Refusal::Stalled);
     }
-    if !lane.write_busy && lane.queue.is_empty() {
+    if !lane.write_busy && lane.hold.is_none() && lane.queue.is_empty() {
         if let Some((conn_id, tx)) = lane.conns.last().cloned() {
             lane.write_busy = true;
             return Enter::Ready(Admitted {
@@ -418,6 +468,7 @@ mod tests {
             conn_id,
             registered_at: Instant::now(),
             started: Arc::new(AtomicBool::new(false)),
+            hold_max: None,
             tx,
         }
     }

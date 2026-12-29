@@ -928,6 +928,116 @@ describe("createDispatcher", () => {
       ["RESULT", 2],
     ]);
   });
+
+  describe("LATE_RESULT", () => {
+    type Posted = {
+      type?: string;
+      requestId?: number;
+      ok?: boolean;
+      result?: unknown;
+      code?: string;
+    };
+
+    test("a job that outlives its deadline posts LATE_RESULT with the real result", async () => {
+      const posted: Posted[] = [];
+      const dispatch = createDispatcher(makeMockFigma(), (m) => posted.push(m as Posted));
+      dispatch({
+        type: "EXECUTE",
+        requestId: 21,
+        timeoutMs: 20,
+        code: "await new Promise((r) => setTimeout(r, 80)); return 'done';",
+      });
+      await waitUntil(() => posted.some((m) => m.type === "LATE_RESULT"), "LATE_RESULT");
+      const first = posted.find((m) => m.type === "RESULT");
+      expect(first?.code).toBe("started_unknown");
+      const late = posted.find((m) => m.type === "LATE_RESULT");
+      expect(late).toMatchObject({ requestId: 21, ok: true, result: "done" });
+      // The RESULT comes first, then the LATE_RESULT.
+      expect(posted.findIndex((m) => m.type === "RESULT")).toBeLessThan(
+        posted.findIndex((m) => m.type === "LATE_RESULT"),
+      );
+    });
+
+    test("a late job that throws posts LATE_RESULT with ok:false and its code", async () => {
+      const posted: Posted[] = [];
+      const dispatch = createDispatcher(makeMockFigma(), (m) => posted.push(m as Posted));
+      dispatch({
+        type: "EXECUTE",
+        requestId: 22,
+        timeoutMs: 20,
+        code: "await new Promise((r) => setTimeout(r, 60)); throw new Error('late boom');",
+      });
+      await waitUntil(() => posted.some((m) => m.type === "LATE_RESULT"), "LATE_RESULT");
+      const late = posted.find((m) => m.type === "LATE_RESULT");
+      expect(late).toMatchObject({ requestId: 22, ok: false, code: "script_error" });
+    });
+
+    test("a job that ends in time posts no LATE_RESULT", async () => {
+      const posted: Posted[] = [];
+      const dispatch = createDispatcher(makeMockFigma(), (m) => posted.push(m as Posted));
+      dispatch({ type: "EXECUTE", requestId: 23, timeoutMs: 5000, code: "return 1;" });
+      await waitUntil(() => posted.some((m) => m.type === "RESULT"), "RESULT");
+      await new Promise((r) => setTimeout(r, 30));
+      expect(posted.some((m) => m.type === "LATE_RESULT")).toBe(false);
+    });
+
+    test("the dispatcher owns the only timeout race: one started_unknown RESULT", async () => {
+      // handleExecute gets no timeoutMs of its own, so its inner race cannot
+      // resolve first and swallow the real result.
+      const posted: Posted[] = [];
+      const dispatch = createDispatcher(makeMockFigma(), (m) => posted.push(m as Posted));
+      dispatch({
+        type: "EXECUTE",
+        requestId: 24,
+        timeoutMs: 20,
+        code: "await new Promise((r) => setTimeout(r, 60)); return 7;",
+      });
+      await waitUntil(() => posted.some((m) => m.type === "LATE_RESULT"), "LATE_RESULT");
+      const results = posted.filter((m) => m.type === "RESULT");
+      expect(results).toHaveLength(1);
+      expect(results[0]?.code).toBe("started_unknown");
+      expect(posted.find((m) => m.type === "LATE_RESULT")?.result).toBe(7);
+    });
+
+    test("a timed-out read posts no LATE_RESULT", async () => {
+      const mockNode = {
+        id: "1:5",
+        width: 10,
+        height: 10,
+        async exportAsync() {
+          await new Promise((r) => setTimeout(r, 80));
+          return new Uint8Array([]);
+        },
+      };
+      const figma = makeMockFigma({
+        currentPage: { selection: [mockNode] },
+        base64Encode: () => "",
+      });
+      const posted: Posted[] = [];
+      const dispatch = createDispatcher(figma, (m) => posted.push(m as Posted));
+      dispatch({ type: "SCREENSHOT", requestId: 25, timeoutMs: 20 });
+      await waitUntil(() => posted.some((m) => m.type === "RESULT"), "RESULT");
+      await new Promise((r) => setTimeout(r, 120));
+      expect(posted.some((m) => m.type === "LATE_RESULT")).toBe(false);
+    });
+
+    test("a failing post of the LATE_RESULT does not break the queue", async () => {
+      const posted: Posted[] = [];
+      const dispatch = createDispatcher(makeMockFigma(), (m) => {
+        if ((m as Posted).type === "LATE_RESULT") throw new Error("closed");
+        posted.push(m as Posted);
+      });
+      dispatch({
+        type: "EXECUTE",
+        requestId: 26,
+        timeoutMs: 20,
+        code: "await new Promise((r) => setTimeout(r, 40)); return 1;",
+      });
+      await new Promise((r) => setTimeout(r, 100));
+      dispatch({ type: "EXECUTE", requestId: 27, code: "return 2;" });
+      await waitUntil(() => posted.some((m) => m.requestId === 27 && m.type === "RESULT"), "next");
+    });
+  });
 });
 
 /** Normalised prefix of a frame, as calibrate stores it. */

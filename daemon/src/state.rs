@@ -283,6 +283,8 @@ pub struct AppState {
     /// `new_with_token`. `None` means MCP mode (an in-process test state has
     /// no home to persist a mode in, and `/mcp` stays open for it).
     home: Option<std::path::PathBuf>,
+    /// Late results of jobs that ended `started_unknown` (`late.rs`).
+    pub(crate) late: crate::late::LateResults,
     /// Sender of the per-job log (`job_log.rs`). `None` when the log is off
     /// (`TURBOFIG_JOB_LOG=0`) and for every in-process test state.
     job_log: Option<crate::job_log::JobLogTx>,
@@ -350,6 +352,7 @@ impl AppState {
             job_counter: Arc::new(AtomicUsize::new(0)),
             plugin_seen_path,
             home: None,
+            late: crate::late::LateResults::default(),
             job_log: None,
             token_restore_last_error: Mutex::new(None),
             token_restore_gave_up: std::sync::atomic::AtomicBool::new(false),
@@ -665,6 +668,19 @@ impl AppState {
         let moved = if keep_pending {
             lane.take_pending_of(conn_id)
         } else {
+            // A write job that had started and loses its connection may
+            // still run in the plugin (the plugin's main thread outlives a
+            // UI reconnect): hold the write slot and expect its late result,
+            // as for a timeout.
+            let lost: Vec<(u64, Duration)> = lane
+                .pending
+                .iter()
+                .filter(|(_, e)| e.conn_id == conn_id && e.started.load(Ordering::SeqCst))
+                .filter_map(|(id, e)| e.hold_max.map(|max| (*id, max)))
+                .collect();
+            for (id, max) in lost {
+                self.note_unknown(cell, &mut lane, id, max);
+            }
             Vec::new()
         };
         lane.remove_conn(conn_id);
@@ -672,7 +688,12 @@ impl AppState {
             return moved;
         }
         let runtime = tokio::runtime::Handle::try_current().ok();
-        if cell.key.is_empty() || lane.queue.is_empty() || runtime.is_none() {
+        // A held lane stays open for the grace too: the reconnected window
+        // finds the hold, and the next write cannot overlap the old job.
+        if cell.key.is_empty()
+            || (lane.queue.is_empty() && lane.hold.is_none())
+            || runtime.is_none()
+        {
             lane.close();
             drop(lane);
             remove_lane_entry(&self.lanes, cell);
@@ -1105,9 +1126,22 @@ impl AppState {
     /// a STARTED frame for this id arrives (read by `plugin_call::call_plugin`
     /// after a timeout or disconnect to build a `not_started`/`started_unknown`
     /// response). Returns `None` if the connection is already gone.
+    #[cfg(test)]
     pub(crate) fn register_pending_if_connected(
         &self,
         conn_id: u64,
+    ) -> Option<(u64, oneshot::Receiver<Value>, Arc<AtomicBool>)> {
+        self.register_pending_kind(conn_id, None)
+    }
+
+    /// `register_pending_if_connected` for a request of a known kind.
+    /// `hold_max` is `Some` for a write job (`EXECUTE`): when it ends
+    /// `started_unknown`, the file's write slot is held for at most that long
+    /// (see `lane::Hold`).
+    pub(crate) fn register_pending_kind(
+        &self,
+        conn_id: u64,
+        hold_max: Option<Duration>,
     ) -> Option<(u64, oneshot::Receiver<Value>, Arc<AtomicBool>)> {
         let connections = self.connections.lock().unwrap_or_else(|e| e.into_inner());
         let conn = connections.get(&conn_id)?;
@@ -1126,6 +1160,7 @@ impl AppState {
                 conn_id,
                 registered_at: Instant::now(),
                 started: started.clone(),
+                hold_max,
                 tx,
             },
         );
@@ -1170,14 +1205,79 @@ impl AppState {
         // Any frame from the plugin, a late reply too, proves its main
         // thread runs again: the stall ends.
         lane.stalled = false;
-        if let std::collections::hash_map::Entry::Occupied(entry) = lane.pending.entry(id) {
-            if entry.get().conn_id == conn_id {
-                let entry = entry.remove();
-                let _ = entry.tx.send(value);
+        match lane.pending.get(&id).map(|e| e.conn_id) {
+            Some(owner) if owner == conn_id => {
+                if let Some(entry) = lane.pending.remove(&id) {
+                    // A write job that the plugin itself reports as
+                    // `started_unknown` may still run: hold the file's write
+                    // slot and expect its late result. This runs here, on the
+                    // frame's own task, so a `LATE_RESULT` right behind this
+                    // reply always finds its entry.
+                    if let Some(max) = entry.hold_max {
+                        if is_started_unknown(&value) {
+                            self.note_unknown(&cell, &mut lane, id, max);
+                        }
+                    }
+                    let _ = entry.tx.send(value);
+                }
             }
             // Owned by a different connection: leave it in place for its
             // rightful owner, and drop this forged reply.
+            Some(_) => {}
+            // No caller waits: a reply after the caller's deadline. When it
+            // is the real outcome of a job we expect, it ends the hold. The
+            // plugin's own `started_unknown` reply does not: the job may
+            // still run.
+            None => {
+                if !is_started_unknown(&value) {
+                    self.finish_late(&cell, &mut lane, id, &value);
+                }
+            }
         }
+    }
+
+    /// A job `id` on this lane ended `started_unknown` and may still run:
+    /// expect its late result and hold the write slot for at most `max`.
+    /// Call with the lane locked.
+    pub(crate) fn note_unknown(
+        &self,
+        cell: &Arc<LaneCell>,
+        lane: &mut crate::lane::Lane,
+        id: u64,
+        max: Duration,
+    ) {
+        self.late.expect(id, &cell.key);
+        crate::lane::start_hold(cell, lane, id, hold_for(max));
+    }
+
+    /// Stores the real outcome of job `id` when the job is one we expect,
+    /// then ends its hold. Call with the lane locked.
+    fn finish_late(
+        &self,
+        cell: &Arc<LaneCell>,
+        lane: &mut crate::lane::Lane,
+        id: u64,
+        value: &Value,
+    ) {
+        if !matches!(self.late.lookup(id), crate::late::Lookup::Running) {
+            return;
+        }
+        let (reply, _) = crate::ops::execute_reply(value);
+        if self.late.complete(id, &cell.key, reply) {
+            crate::lane::end_hold(cell, lane, id);
+        }
+    }
+
+    /// A `LATE_RESULT` frame: the real outcome of a job that ended after its
+    /// deadline. It counts only from a connection on the job's own file, and
+    /// only for a job the daemon expects (`started_unknown` was answered).
+    pub(crate) fn late_result(&self, id: u64, conn_id: u64, value: &Value) {
+        let Some(cell) = self.lane_of(conn_id) else {
+            return;
+        };
+        let mut lane = cell.lock();
+        lane.stalled = false;
+        self.finish_late(&cell, &mut lane, id, value);
     }
 
     /// Remove and drop the oneshot sender for `id`, registered on `conn_id`.
@@ -1189,7 +1289,16 @@ impl AppState {
         // FILE_INFO that renames the file) between the lookup and the removal.
         let connections = self.connections.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(conn) = connections.get(&conn_id) {
-            conn.lane.lock().pending.remove(&id);
+            let mut lane = conn.lane.lock();
+            if let Some(entry) = lane.pending.remove(&id) {
+                // A write job that had started and now loses its caller (a
+                // timeout, or a dropped call) may still run in the plugin.
+                if let Some(max) = entry.hold_max {
+                    if entry.started.load(Ordering::SeqCst) {
+                        self.note_unknown(&conn.lane, &mut lane, id, max);
+                    }
+                }
+            }
         }
     }
 
@@ -1224,6 +1333,23 @@ impl AppState {
         };
         lanes.iter().map(|l| l.lock().pending.len()).sum()
     }
+}
+
+/// True for a plugin reply that says the job started and its outcome is not
+/// known (`started_unknown`).
+fn is_started_unknown(v: &Value) -> bool {
+    v.get("ok").and_then(Value::as_bool) == Some(false)
+        && v.get("code").and_then(Value::as_str) == Some("started_unknown")
+}
+
+/// Shortest write hold: a very small run budget must not leave a job that
+/// runs on with no hold at all.
+const HOLD_MIN: Duration = Duration::from_secs(5);
+
+/// How long to hold the write slot after a job with run budget `budget` ended
+/// `started_unknown`: the budget, between `HOLD_MIN` and `lane::HOLD_CAP`.
+pub(crate) fn hold_for(budget: Duration) -> Duration {
+    budget.clamp(HOLD_MIN, crate::lane::HOLD_CAP)
 }
 
 impl Default for AppState {
@@ -1925,5 +2051,177 @@ mod tests {
             let want = crate::ws::connection_mode_message(state.connection_mode());
             assert_eq!(last, want, "the last broadcast must match the marker");
         }
+    }
+
+    /// A state with one keyed connection. Returns it with its conn id and
+    /// the lane.
+    fn keyed(
+        fk: &str,
+    ) -> (
+        Arc<AppState>,
+        u64,
+        Arc<LaneCell>,
+        mpsc::UnboundedReceiver<String>,
+    ) {
+        let state = Arc::new(AppState::with_timeout(Duration::from_secs(5)));
+        let (tx, rx) = mpsc::unbounded_channel::<String>();
+        let conn = state.add_connection(tx);
+        state.set_connection_info(conn, fk.to_owned(), "File".to_owned());
+        let cell = state.lane_of(conn).expect("lane");
+        (state, conn, cell, rx)
+    }
+
+    fn started_unknown_reply() -> Value {
+        json!({"ok": false, "code": "started_unknown", "error": "late"})
+    }
+
+    #[tokio::test]
+    async fn a_plugin_started_unknown_reply_holds_the_lane_and_expects_a_late_result() {
+        // The reply path (audit must-change 5): the usual way a job ends
+        // `started_unknown` is the plugin's own RESULT, not a daemon timeout.
+        let (state, conn, cell, _rx) = keyed("fk");
+        let (id, _wait, _started) = state
+            .register_pending_kind(conn, Some(Duration::from_secs(30)))
+            .expect("live");
+        state.resolve(id, conn, started_unknown_reply());
+        assert_eq!(cell.lock().hold, Some(crate::lane::Hold { id }));
+        assert_eq!(state.late.lookup(id), crate::late::Lookup::Running);
+    }
+
+    #[tokio::test]
+    async fn a_read_that_ends_started_unknown_sets_no_hold() {
+        let (state, conn, cell, _rx) = keyed("fk");
+        let (id, _wait, _started) = state.register_pending_kind(conn, None).expect("live");
+        state.resolve(id, conn, started_unknown_reply());
+        assert_eq!(cell.lock().hold, None);
+        assert_eq!(state.late.lookup(id), crate::late::Lookup::Unknown);
+    }
+
+    #[tokio::test]
+    async fn a_cancelled_started_write_holds_the_lane_but_a_not_started_one_does_not() {
+        let (state, conn, cell, _rx) = keyed("fk");
+        let (a, _wa, started_a) = state
+            .register_pending_kind(conn, Some(Duration::from_secs(30)))
+            .expect("live");
+        started_a.store(true, Ordering::SeqCst);
+        state.cancel_pending(conn, a);
+        assert_eq!(cell.lock().hold, Some(crate::lane::Hold { id: a }));
+        assert_eq!(state.late.lookup(a), crate::late::Lookup::Running);
+
+        let (state, conn, cell, _rx) = keyed("fk");
+        let (b, _wb, _started_b) = state
+            .register_pending_kind(conn, Some(Duration::from_secs(30)))
+            .expect("live");
+        state.cancel_pending(conn, b);
+        assert_eq!(cell.lock().hold, None, "never started: a retry is safe");
+        assert_eq!(state.late.lookup(b), crate::late::Lookup::Unknown);
+    }
+
+    #[tokio::test]
+    async fn a_reconnect_while_a_write_runs_holds_the_lane_for_the_new_connection() {
+        // Plan-check finding 3: `Disconnected(started)` must hold too.
+        let (state, conn, cell, _rx) = keyed("fk");
+        let (id, wait, started) = state
+            .register_pending_kind(conn, Some(Duration::from_secs(30)))
+            .expect("live");
+        started.store(true, Ordering::SeqCst);
+        state.remove_connection(conn);
+        assert!(wait.await.is_err(), "the caller sees a disconnect");
+        assert_eq!(cell.lock().hold, Some(crate::lane::Hold { id }));
+        assert!(!cell.lock().closed, "the held lane waits for a reconnect");
+
+        // The same file reconnects: it shares the lane and its hold.
+        let (tx2, _rx2) = mpsc::unbounded_channel::<String>();
+        let conn2 = state.add_connection(tx2);
+        state.set_connection_info(conn2, "fk".to_owned(), "File".to_owned());
+        let cell2 = state.lane_of(conn2).expect("lane");
+        assert!(Arc::ptr_eq(&cell, &cell2));
+        assert!(cell2.lock().hold.is_some());
+
+        // The late result arrives on the new connection and ends the hold.
+        state.late_result(id, conn2, &json!({"ok": true, "result": 5}));
+        assert_eq!(cell2.lock().hold, None);
+        assert_eq!(
+            state.late.lookup(id),
+            crate::late::Lookup::Done(json!({"ok": true, "result": 5}))
+        );
+    }
+
+    #[tokio::test]
+    async fn a_reconnect_with_a_job_that_never_started_leaves_no_hold() {
+        let (state, conn, cell, _rx) = keyed("fk");
+        let (_id, wait, _started) = state
+            .register_pending_kind(conn, Some(Duration::from_secs(30)))
+            .expect("live");
+        state.remove_connection(conn);
+        assert!(wait.await.is_err());
+        assert_eq!(cell.lock().hold, None);
+        assert!(cell.lock().closed);
+    }
+
+    #[tokio::test]
+    async fn a_late_result_ends_the_hold_and_a_responsive_plugin_does_not() {
+        // Audit must-change 4: any other frame proves nothing about the job.
+        let (state, conn, cell, _rx) = keyed("fk");
+        let (id, _w, _s) = state
+            .register_pending_kind(conn, Some(Duration::from_secs(30)))
+            .expect("live");
+        state.resolve(id, conn, started_unknown_reply());
+        // A STATUS answer, a STARTED frame and a repeat started_unknown.
+        let (other, _w2, _s2) = state.register_pending_kind(conn, None).expect("live");
+        state.resolve(other, conn, json!({"ok": true}));
+        state.mark_started(id, conn);
+        state.resolve(id, conn, started_unknown_reply());
+        assert_eq!(cell.lock().hold, Some(crate::lane::Hold { id }));
+        // A LATE_RESULT from another file is dropped.
+        let (tx2, _rx2) = mpsc::unbounded_channel::<String>();
+        let foreign = state.add_connection(tx2);
+        state.set_connection_info(foreign, "other".to_owned(), "Other".to_owned());
+        state.late_result(id, foreign, &json!({"ok": true}));
+        assert!(cell.lock().hold.is_some());
+        // The real one ends it.
+        state.late_result(id, conn, &json!({"ok": true, "result": 1}));
+        assert_eq!(cell.lock().hold, None);
+    }
+
+    #[tokio::test]
+    async fn an_old_plugin_late_plain_result_ends_the_hold() {
+        let (state, conn, cell, _rx) = keyed("fk");
+        let (id, wait, started) = state
+            .register_pending_kind(conn, Some(Duration::from_secs(30)))
+            .expect("live");
+        started.store(true, Ordering::SeqCst);
+        drop(wait);
+        state.cancel_pending(conn, id);
+        assert!(cell.lock().hold.is_some());
+        state.resolve(id, conn, json!({"ok": true, "result": "late"}));
+        assert_eq!(cell.lock().hold, None);
+        assert_eq!(
+            state.late.lookup(id),
+            crate::late::Lookup::Done(json!({"ok": true, "result": "late"}))
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_hold_ends_after_its_time_limit_without_a_late_result() {
+        // An old plugin never sends LATE_RESULT: HOLD_MAX is the only exit.
+        let (state, conn, cell, _rx) = keyed("fk");
+        let (id, _w, started) = state
+            .register_pending_kind(conn, Some(Duration::from_secs(20)))
+            .expect("live");
+        started.store(true, Ordering::SeqCst);
+        state.cancel_pending(conn, id);
+        assert!(cell.lock().hold.is_some());
+        tokio::time::sleep(Duration::from_secs(19)).await;
+        assert!(cell.lock().hold.is_some(), "still held before the limit");
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        assert_eq!(cell.lock().hold, None);
+    }
+
+    #[test]
+    fn hold_for_stays_between_the_floor_and_the_cap() {
+        assert_eq!(hold_for(Duration::from_secs(1)), HOLD_MIN);
+        assert_eq!(hold_for(Duration::from_secs(20)), Duration::from_secs(20));
+        assert_eq!(hold_for(Duration::from_secs(600)), crate::lane::HOLD_CAP);
     }
 }
