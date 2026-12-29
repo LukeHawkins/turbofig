@@ -79,6 +79,9 @@ Releases are listed below, newest first. Unreleased changes go under [Unreleased
   that was sent but had no `STARTED` yet with `not_started` (safe to retry).
   The plugin may already hold it, so the reply is `started_unknown` with a
   `requestId`, and the file's write slot is held until its late result.
+- The late-result map no longer drops a job that still holds a file's write
+  slot when 64 jobs are recorded. A finished job goes first. The map holds at
+  most 256 entries.
 
 ## [0.2.2] - 2026-11-30
 

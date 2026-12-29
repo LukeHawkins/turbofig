@@ -17,8 +17,14 @@ use std::collections::{HashMap, VecDeque};
 use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
-/// Most jobs kept at once. The oldest goes first.
+/// Most jobs kept at once. The oldest finished job goes first. A job still
+/// `Running` may hold its file's write slot (a `LATE_RESULT` must find it),
+/// so it stays until `HARD_MAX_ENTRIES`.
 pub(crate) const MAX_ENTRIES: usize = 64;
+
+/// The most entries the map ever holds, `Running` ones included. Only more
+/// than this many files held at once reach it; the oldest goes then.
+pub(crate) const HARD_MAX_ENTRIES: usize = 256;
 
 /// Most bytes of stored replies. The oldest entry goes first.
 pub(crate) const MAX_BYTES: usize = 32 * 1024 * 1024;
@@ -81,12 +87,33 @@ impl Inner {
         }
     }
 
+    /// The oldest entry that holds a reply, other than `keep`.
+    fn oldest_done_except(&self, keep: Option<u64>) -> Option<u64> {
+        self.order.iter().copied().find(|id| {
+            Some(*id) != keep
+                && matches!(
+                    self.map.get(id),
+                    Some(Entry {
+                        slot: Slot::Done { .. },
+                        ..
+                    })
+                )
+        })
+    }
+
     fn evict_to_fit(&mut self, extra_bytes: usize) {
         while self.map.len() >= MAX_ENTRIES || self.bytes + extra_bytes > MAX_BYTES {
-            let Some(&oldest) = self.order.front() else {
+            // A `Running` entry may still hold a lane: it goes only past the
+            // hard cap.
+            let victim = self.oldest_done_except(None).or_else(|| {
+                (self.map.len() >= HARD_MAX_ENTRIES)
+                    .then(|| self.order.front().copied())
+                    .flatten()
+            });
+            let Some(victim) = victim else {
                 break;
             };
-            self.remove(oldest);
+            self.remove(victim);
         }
     }
 }
@@ -182,7 +209,8 @@ impl Inner {
             return;
         }
         while self.bytes + extra_bytes > MAX_BYTES {
-            let Some(&oldest) = self.order.iter().find(|x| **x != keep) else {
+            // Only a stored reply frees bytes.
+            let Some(oldest) = self.oldest_done_except(Some(keep)) else {
                 break;
             };
             self.remove(oldest);
@@ -194,6 +222,38 @@ impl Inner {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn a_running_entry_is_not_evicted_while_the_map_is_full() {
+        let late = LateResults::default();
+        for id in 1..=MAX_ENTRIES as u64 {
+            late.expect(id, "fk");
+        }
+        // A finished job goes first, whatever its age.
+        assert!(late.complete(2, "fk", json!({"ok": true})));
+        late.expect(1000, "fk");
+        assert_eq!(late.lookup(2), Lookup::Unknown);
+        assert_eq!(late.lookup(1), Lookup::Running, "the oldest still runs");
+        // All running: nothing is evicted, so every hold keeps its entry.
+        late.expect(1001, "fk");
+        assert_eq!(late.lookup(1), Lookup::Running);
+        assert_eq!(late.lookup(1001), Lookup::Running);
+        assert!(late.complete(1, "fk", json!({"ok": true, "result": 9})));
+    }
+
+    #[test]
+    fn the_map_stays_bounded_even_when_every_entry_runs() {
+        let late = LateResults::default();
+        for id in 1..=(HARD_MAX_ENTRIES as u64 * 2) {
+            late.expect(id, "fk");
+        }
+        assert!(late.len() <= HARD_MAX_ENTRIES, "{}", late.len());
+        assert_eq!(
+            late.lookup(HARD_MAX_ENTRIES as u64 * 2),
+            Lookup::Running,
+            "the newest is kept"
+        );
+    }
 
     #[test]
     fn an_unknown_id_is_unknown() {
@@ -235,14 +295,19 @@ mod tests {
     }
 
     #[test]
-    fn the_map_keeps_at_most_max_entries_and_drops_the_oldest() {
+    fn the_map_keeps_at_most_max_entries_and_drops_the_oldest_finished_job() {
         let late = LateResults::default();
         for id in 0..(MAX_ENTRIES as u64 + 10) {
             late.expect(id, "fk");
+            // Each job finishes at once, so every one can be evicted.
+            assert!(late.complete(id, "fk", json!({"ok": true})));
         }
         assert_eq!(late.len(), MAX_ENTRIES);
         assert_eq!(late.lookup(0), Lookup::Unknown);
-        assert_eq!(late.lookup(MAX_ENTRIES as u64 + 9), Lookup::Running);
+        assert_eq!(
+            late.lookup(MAX_ENTRIES as u64 + 9),
+            Lookup::Done(json!({"ok": true}))
+        );
     }
 
     #[test]

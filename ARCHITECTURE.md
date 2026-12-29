@@ -58,7 +58,7 @@ The daemon is always-on. A launchd service starts it at login and `KeepAlive` re
 | `config.rs` | Env-driven settings: ports, request timeout, bridge dir |
 | `state.rs` | `AppState`, the connection registry, session pairing, the reconnect grace and the drain hook for the write queue, `begin_job`/`JobGuard` (whole-call job counting), `mark_plugin_seen` |
 | `lane.rs` | The per-file lane, keyed by `fileKey` (two windows or a UI reconnect share one): its live connections, its own pending-request map, its fair write queue (`FairQueue`, `enter_write`, `WaitHandle`, the RAII `WriteTicket`), its `stalled` flag and its screenshot counter behind its own mutex. A connection has a private lane until `FILE_INFO` names its file. A lane is closed (a `closed` flag checked under its mutex) when its last connection goes |
-| `late.rs` | `LateResults`: one mutex over a small bounded map (64 entries, 32 MiB, 10 min) of write jobs that ended `started_unknown`: `Running`, then `Done` with the real reply. Read by `status` with a `requestId` |
+| `late.rs` | `LateResults`: one mutex over a small bounded map (64 entries, 32 MiB, 10 min; a `Running` job is kept past 64, up to a hard cap of 256, because it may hold a lane) of write jobs that ended `started_unknown`: `Running`, then `Done` with the real reply. Read by `status` with a `requestId` |
 | `job_log.rs` | The per-job log `<home>/jobs.log`: `JobRecord`, the bounded `JobLogTx` (`try_send`, never blocks), the writer task, one-generation rotation at 10 MiB. `ops/span.rs` (`JobSpan`) times each plugin job and emits its record |
 | `routing.rs` | `RouteError`, `resolve_route` |
 | `plugin_call.rs` | The one register/send/await/timeout/cancel path all four ops share, plus the pending-cleanup drop guard |
