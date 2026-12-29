@@ -7,7 +7,7 @@ same 4 operations as tools (see [MCP setup](mcp-clients.md)).
 
 | Operation | File bridge (default) | MCP tool | What it does |
 |---|---|---|---|
-| execute | `turbofig js <<'EOF'` … `EOF` | `turbofig_execute` | Runs arbitrary Figma Plugin API JavaScript in the connected file and returns its result. Optional `timeoutMs` (1000 to 600000, default 30000) sets the run budget of one call |
+| execute | `turbofig js <<'EOF'` … `EOF` | `turbofig_execute` | Runs arbitrary Figma Plugin API JavaScript in the connected file and returns its result. Optional `timeoutMs` (1000 to 600000, default 30000) sets the run budget of one call; it starts when the job is sent. The daemon sends one execute at a time per file and queues the rest; optional `maxWaitMs` (1000 to 600000, default 60000) caps the queue wait |
 | get_selection | `{"op":"get_selection"}` on stdin | `turbofig_get_selection` | Returns the current selection as a compact, shaped object |
 | screenshot | `turbofig js --shot` (with a job), or `{"op":"screenshot"}` | `turbofig_screenshot` | Exports a PNG of a given node, or the first selected node if none is given, 800 px by default. Optional `timeoutMs` as for execute |
 | status | `{"op":"status"}` on stdin | `turbofig_status` | Returns connection state for the daemon and the connected plugins |
@@ -43,6 +43,7 @@ Errors carry a `code`:
 ```json
 {"ok":false,"code":"not_started","error":"did not start, safe to retry"}
 {"ok":false,"code":"started_unknown","error":"started, may have run: check before retry"}
+{"ok":false,"code":"not_started","reason":"max_wait","error":"waited 60 s in the queue; did not run; safe to retry"}
 {"ok":false,"code":"busy","error":"too many jobs in flight","queueDepth":3,"retryAfterMs":750}
 {"ok":false,"code":"invalid_job","error":"..."}
 ```

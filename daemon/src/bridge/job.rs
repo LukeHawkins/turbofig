@@ -26,10 +26,29 @@ pub(crate) enum Job {
     Files,
 }
 
+/// Longest `client` label a job may carry.
+const MAX_CLIENT_LEN: usize = 64;
+
+/// True for a `client` label: 1 to 64 printable ASCII characters.
+fn client_is_valid(c: &str) -> bool {
+    !c.is_empty() && c.len() <= MAX_CLIENT_LEN && c.bytes().all(|b| (0x20..0x7f).contains(&b))
+}
+
 impl Job {
     /// Parse a job from the raw JSON value read off disk.
     pub(crate) fn parse(raw: &serde_json::Value) -> Result<Job, String> {
-        Job::deserialize(raw).map_err(|e| format!("invalid job: {e}"))
+        let job = Job::deserialize(raw).map_err(|e| format!("invalid job: {e}"))?;
+        let client = match &job {
+            Job::Execute(p) => p.client.as_deref(),
+            Job::Screenshot(p) => p.client.as_deref(),
+            _ => None,
+        };
+        if client.is_some_and(|c| !client_is_valid(c)) {
+            return Err(
+                "invalid job: client must be 1 to 64 printable ASCII characters".to_owned(),
+            );
+        }
+        Ok(job)
     }
 }
 
@@ -118,6 +137,36 @@ mod tests {
         let job = Job::parse(&json!({"op": "execute", "code": "1"})).unwrap();
         let text = serde_json::to_string(&job).unwrap();
         assert!(!text.contains("timeoutMs"), "{text}");
+    }
+
+    #[test]
+    fn parses_client_and_max_wait_and_checks_the_client() {
+        match Job::parse(
+            &json!({"op": "execute", "code": "1", "client": "builder", "maxWaitMs": 5000}),
+        )
+        .unwrap()
+        {
+            Job::Execute(p) => {
+                assert_eq!(p.client.as_deref(), Some("builder"));
+                assert_eq!(p.max_wait_ms, Some(5_000));
+            }
+            _ => panic!("expected Execute"),
+        }
+        for bad in [
+            json!(""),
+            json!("a\nb"),
+            json!("x".repeat(65)),
+            json!("caf\u{e9}"),
+            json!(7),
+        ] {
+            let job = json!({"op": "execute", "code": "1", "client": bad});
+            assert!(Job::parse(&job).is_err(), "{job}");
+        }
+        let job = json!({"op": "screenshot", "client": ""});
+        assert!(Job::parse(&job).is_err());
+        assert!(
+            Job::parse(&json!({"op": "execute", "code": "1", "client": "x".repeat(64)})).is_ok()
+        );
     }
 
     #[test]

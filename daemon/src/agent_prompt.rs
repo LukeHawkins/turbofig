@@ -227,9 +227,12 @@ mod tests {
         for code in ["io_error", "bridge_error", "draining", "ambiguous_target"] {
             assert!(g.contains(code), "guide lacks {code}");
         }
+        assert!(g.contains("--client ROLE"), "guide lacks --client");
+        assert!(g.contains("--max-wait SEC"), "guide lacks --max-wait");
         let unknown = render_guide("0.2.0", BIN, "", "/tmp/bridge", Err("daemon is old"));
         assert!(unknown.contains("unknown \u{2192} run a status job"));
         let md = render_guide_md("0.2.0", "/tmp/bridge");
+        assert!(md.contains("\"client\""), "guide.md lacks the client field");
         for code in ["io_error", "bridge_error", "draining", "ambiguous_target"] {
             assert!(md.contains(code), "guide.md lacks {code}");
         }

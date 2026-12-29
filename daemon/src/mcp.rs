@@ -100,6 +100,14 @@ pub(crate) struct ExecuteParams {
     #[serde(rename = "timeoutMs", default, skip_serializing_if = "Option::is_none")]
     #[schemars(description = "run budget ms, 1000-600000; default 30000")]
     pub(crate) timeout_ms: Option<u64>,
+    #[serde(rename = "maxWaitMs", default, skip_serializing_if = "Option::is_none")]
+    #[schemars(description = "max queue wait ms, 1000-600000; default 60000")]
+    pub(crate) max_wait_ms: Option<u64>,
+    /// Bridge and `POST /job` only: the caller's role, for fair queueing and
+    /// the job log. MCP callers are named by their session.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(skip)]
+    pub(crate) client: Option<String>,
 }
 
 /// Parameters for the turbofig_screenshot tool.
@@ -128,6 +136,10 @@ pub(crate) struct ScreenshotParams {
     #[serde(rename = "timeoutMs", default, skip_serializing_if = "Option::is_none")]
     #[schemars(description = "run budget ms, 1000-600000; default 30000")]
     pub(crate) timeout_ms: Option<u64>,
+    /// Bridge and `POST /job` only: the caller's role, for the job log.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(skip)]
+    pub(crate) client: Option<String>,
 }
 
 fn default_screenshot_scale() -> f64 {
@@ -192,6 +204,8 @@ impl TurbofigHandler {
             code,
             file_key,
             timeout_ms,
+            max_wait_ms,
+            ..
         }): Parameters<ExecuteParams>,
         Extension(parts): Extension<http::request::Parts>,
     ) -> Result<CallToolResult, McpError> {
@@ -202,6 +216,7 @@ impl TurbofigHandler {
             session_id,
             client: client.as_deref(),
             timeout: timeout_ms.map(Duration::from_millis),
+            max_wait: max_wait_ms.map(Duration::from_millis),
         };
         let value = run_execute(&self.state, &ctx, file_key.as_deref(), &code).await;
         Ok(call_tool_result(value))
@@ -257,6 +272,7 @@ impl TurbofigHandler {
             max_dim,
             full_res,
             timeout_ms,
+            ..
         }): Parameters<ScreenshotParams>,
         Extension(parts): Extension<http::request::Parts>,
     ) -> Result<CallToolResult, McpError> {
@@ -267,6 +283,7 @@ impl TurbofigHandler {
             session_id,
             client: client.as_deref(),
             timeout: timeout_ms.map(Duration::from_millis),
+            ..Default::default()
         };
         let value = run_screenshot(
             &self.state,
@@ -616,10 +633,9 @@ async fn job_handler(
     (axum::http::StatusCode::OK, axum::Json(value))
 }
 
-/// The job-log label `<kind>:<id>` for a caller, built only when the job log
-/// is on so the fast path allocates nothing with the log off.
-fn client_label(state: &AppState, kind: &str, id: Option<&str>) -> Option<String> {
-    state.job_log()?;
+/// The client label `<kind>:<id>` for a caller: its fair-queue key and its
+/// job-log name. `None` (no session) puts it in the shared unnamed bucket.
+fn client_label(_state: &AppState, kind: &str, id: Option<&str>) -> Option<String> {
     id.map(|id| format!("{kind}:{id}"))
 }
 

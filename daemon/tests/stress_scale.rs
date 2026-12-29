@@ -13,9 +13,12 @@
 //! moves on after `started_unknown` (an agent must check first).
 //!
 //! The tests print one `SCALE` line per scenario (run with `--nocapture`)
-//! and assert only what must hold: every job ends, every ok reply carries
-//! its own token, no request leaks and no connection drops. Timing bounds
-//! are loose on purpose: a slow CI runner must not fail them.
+//! and assert: every job ends ok with its own token (the daemon sends one
+//! write job at a time per file, so a job never runs out of time in the
+//! plugin queue: zero `busy`, `not_started` and `started_unknown`), turns
+//! are fair (while every client of a file still has work, their finished
+//! counts differ by at most 2), no request leaks and no connection drops.
+//! Timing bounds are loose on purpose: a slow CI runner must not fail them.
 
 mod common;
 
@@ -176,6 +179,8 @@ struct Tally {
     job_ms: Vec<u64>,
     /// Per client: (finished jobs, time the last job finished).
     per_client: HashMap<String, (usize, Duration)>,
+    /// Per file: the client index of each finished job, in finish order.
+    order: HashMap<String, Vec<usize>>,
 }
 
 /// A deterministic run time between 10 and 120 ms for job `n` of a client.
@@ -252,6 +257,7 @@ async fn drive(
                         .or_insert((0, Duration::ZERO));
                     e.0 += 1;
                     e.1 = start.elapsed();
+                    t.order.entry(file.clone()).or_default().push(c);
                 }
             }));
         }
@@ -322,8 +328,43 @@ fn report(
     );
 }
 
-/// The checks that must hold for any scenario, before and after the queue.
-fn assert_sound(state: &Arc<turbofig::AppState>, tally: &Tally, files: &[String], jobs: usize) {
+/// The largest gap between the finished-job counts of a file's clients,
+/// measured after each finish while every client still has work.
+fn worst_spread(order: &[usize], clients: usize, jobs: usize) -> usize {
+    let mut done = vec![0usize; clients];
+    let mut worst = 0;
+    for &c in order {
+        done[c] += 1;
+        if done.iter().any(|&d| d >= jobs) {
+            break;
+        }
+        let spread = done.iter().max().unwrap() - done.iter().min().unwrap();
+        worst = worst.max(spread);
+    }
+    worst
+}
+
+/// The checks every scenario must pass.
+fn assert_sound(
+    state: &Arc<turbofig::AppState>,
+    tally: &Tally,
+    files: &[String],
+    clients: usize,
+    jobs: usize,
+) {
+    assert_eq!(
+        (tally.busy, tally.not_started, tally.started_unknown),
+        (0, 0, 0),
+        "busy, not_started and started_unknown must all be 0"
+    );
+    assert_eq!(tally.ok, files.len() * clients * jobs);
+    for f in files {
+        let spread = worst_spread(&tally.order[f], clients, jobs);
+        assert!(
+            spread <= 2,
+            "{f}: unfair turns, finished counts {spread} apart"
+        );
+    }
     assert!(
         tally.other.is_empty(),
         "unexpected replies: {:?}",
@@ -356,7 +397,7 @@ async fn one_file_with_five_agents() {
     connect_fake_plugin(port, &state, &files[0]).await;
     let (mut tally, wall) = drive(&state, &files, 5, 16).await;
     report("1x5", &mut tally, wall, &mut log_rx);
-    assert_sound(&state, &tally, &files, 16);
+    assert_sound(&state, &tally, &files, 5, 16);
     // 80 jobs of 10 to 120 ms run one at a time in about 5 s; allow far more.
     assert!(wall < Duration::from_secs(60), "wall {wall:?}");
 }
@@ -370,7 +411,7 @@ async fn twenty_files_with_four_agents_each() {
     }
     let (mut tally, wall) = drive(&state, &files, 4, 12).await;
     report("20x4", &mut tally, wall, &mut log_rx);
-    assert_sound(&state, &tally, &files, 12);
+    assert_sound(&state, &tally, &files, 4, 12);
     // Files run in parallel: about 3 s of work per file; allow far more.
     assert!(wall < Duration::from_secs(60), "wall {wall:?}");
 }

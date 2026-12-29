@@ -21,13 +21,23 @@ pub struct CallCtx<'a> {
     /// Routing key: the HTTP MCP session or the `POST /job` session. The file
     /// bridge has none.
     pub session_id: Option<&'a str>,
-    /// Who made the call, for the job log (`mcp:<id>` or `job:<id>`).
+    /// Who made the call (`mcp:<id>`, `job:<id>` or a job's `client` role): the
+    /// fair-queue key and the job-log name. `None` is the shared unnamed bucket.
     pub client: Option<&'a str>,
     /// Run budget of this one call. `None` means the daemon default
     /// (`TURBOFIG_REQUEST_TIMEOUT_MS`). A value is clamped to
     /// `MIN_CALL_TIMEOUT_MS..=MAX_CALL_TIMEOUT_MS` when it is used.
     pub timeout: Option<Duration>,
+    /// Longest a write job may wait in the daemon for its file's write slot.
+    /// `None` means `DEFAULT_MAX_WAIT_MS`. A value is clamped to
+    /// `MIN_CALL_TIMEOUT_MS..=MAX_CALL_TIMEOUT_MS` when it is used.
+    pub max_wait: Option<Duration>,
 }
+
+/// Default queue wait of a write job (ms). With the default run budget
+/// (30 s) and grace (1 s) a caller has its answer within about 91 s, under
+/// the 120 s an agent's shell tool allows one command.
+pub const DEFAULT_MAX_WAIT_MS: u64 = 60_000;
 
 /// Smallest per-call run budget (ms).
 pub const MIN_CALL_TIMEOUT_MS: u64 = 1_000;
@@ -44,6 +54,24 @@ impl CallCtx<'_> {
             ),
             None => default,
         }
+    }
+
+    /// The queue wait for this call: the clamped per-call value, else
+    /// `DEFAULT_MAX_WAIT_MS`.
+    pub fn max_wait(&self) -> Duration {
+        match self.max_wait {
+            Some(t) => t.clamp(
+                Duration::from_millis(MIN_CALL_TIMEOUT_MS),
+                Duration::from_millis(MAX_CALL_TIMEOUT_MS),
+            ),
+            None => Duration::from_millis(DEFAULT_MAX_WAIT_MS),
+        }
+    }
+
+    /// The fairness key: the client label, or empty (the shared bucket of
+    /// unnamed callers).
+    pub(crate) fn client_key(&self) -> &str {
+        self.client.unwrap_or("")
     }
 }
 
@@ -72,5 +100,17 @@ mod tests {
         assert_eq!(with(1).run_budget(default), Duration::from_millis(1_000));
         assert_eq!(with(45_000).run_budget(default), Duration::from_secs(45));
         assert_eq!(with(u64::MAX).run_budget(default), Duration::from_secs(600));
+    }
+
+    #[test]
+    fn max_wait_uses_the_default_and_clamps_a_per_call_value() {
+        let with = |ms| CallCtx {
+            max_wait: Some(Duration::from_millis(ms)),
+            ..Default::default()
+        };
+        assert_eq!(CallCtx::default().max_wait(), Duration::from_secs(60));
+        assert_eq!(with(10).max_wait(), Duration::from_secs(1));
+        assert_eq!(with(5_000).max_wait(), Duration::from_secs(5));
+        assert_eq!(with(u64::MAX).max_wait(), Duration::from_secs(600));
     }
 }

@@ -82,12 +82,16 @@ fn random_counter_start() -> u64 {
 
 /// Default hint, in milliseconds, given back on a `busy` admission rejection
 /// for a file with the smallest possible queue depth. Scaled up by
-/// queue depth (see `try_admit`) and capped at `MAX_RETRY_AFTER_MS`, so a
-/// caller retrying on the hint backs off further the busier the lane is,
+/// queue depth (see `try_admit_read`) and capped at `MAX_RETRY_AFTER_MS`, so
+/// a caller retrying on the hint backs off further the busier the lane is,
 /// without ever asking it to wait an unreasonable amount of time.
-const BASE_RETRY_AFTER_MS: u64 = 250;
+pub(crate) const BASE_RETRY_AFTER_MS: u64 = 250;
 /// Longest `retryAfterMs` hint a `busy` rejection ever gives.
-const MAX_RETRY_AFTER_MS: u64 = 4_000;
+pub(crate) const MAX_RETRY_AFTER_MS: u64 = 4_000;
+
+/// How long a file's queued write jobs wait for a window to reconnect after
+/// its last connection closed. The plugin UI reconnects within 2 s.
+pub(crate) const RECONNECT_GRACE: Duration = Duration::from_secs(3);
 
 /// Per-file queue-health snapshot, the shape `named_connections_json`
 /// (and so `turbofig_status`, the bridge status op, and `/health`) reports
@@ -97,22 +101,23 @@ pub(crate) struct QueueStats {
     /// Requests of any kind (STATUS, EXECUTE, GET_SELECTION, SCREENSHOT)
     /// currently sent to the plugin and awaiting its RESULT.
     pub pending_jobs: usize,
-    /// EXECUTE/SCREENSHOT jobs currently admitted on this file's lane.
-    /// Saturates at the daemon's `max_inflight`.
+    /// The write job holding the slot plus the SCREENSHOT jobs admitted.
     pub in_flight: usize,
+    /// Write jobs waiting in the daemon for the file's write slot.
+    pub queued: usize,
     /// Age, in milliseconds, of the oldest currently-pending request on this
     /// file. `None` when nothing is pending.
     pub oldest_pending_age_ms: Option<u64>,
     /// Milliseconds since an admitted job on this file last completed.
     /// `None` when none ever has.
     pub last_job_completed_ago_ms: Option<u64>,
-    /// True when this file's lane is at capacity: a new EXECUTE/SCREENSHOT
-    /// job would get `busy` right now.
+    /// True when a new job would get `busy` right now: the write queue is
+    /// full, or the screenshot cap is reached.
     pub saturated: bool,
 }
 
-/// An error returned by `try_admit` when a file's lane is already at
-/// capacity.
+/// An error returned by `try_admit_read` when a file's lane is already at
+/// its screenshot cap.
 #[derive(Debug)]
 pub(crate) struct BusyInfo {
     /// Jobs currently admitted on the lane that rejected this one.
@@ -121,65 +126,65 @@ pub(crate) struct BusyInfo {
     pub retry_after_ms: u64,
 }
 
-/// RAII guard returned by `try_admit`. Releases this job's slot in its
-/// file's lane on drop (including an early return or a panic unwind), so a
-/// call site never has to remember to release by hand on every exit path.
-pub(crate) struct AdmitGuard {
+/// RAII guard returned by `try_admit_read`. Releases this screenshot's slot
+/// in its file's lane on drop (including an early return or a panic
+/// unwind), so a call site never has to release by hand.
+pub(crate) struct ReadGuard {
     lane: Option<Arc<LaneCell>>,
 }
 
-impl std::fmt::Debug for AdmitGuard {
+impl std::fmt::Debug for ReadGuard {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("AdmitGuard")
+        f.debug_struct("ReadGuard")
             .field("lane", &self.lane.as_ref().map(|l| l.key.as_str()))
             .finish()
     }
 }
 
-impl Drop for AdmitGuard {
+impl Drop for ReadGuard {
     fn drop(&mut self) {
         if let Some(cell) = &self.lane {
             let mut lane = cell.lock();
-            lane.in_flight = lane.in_flight.saturating_sub(1);
+            lane.reads_out = lane.reads_out.saturating_sub(1);
             lane.last_completed = Some(Instant::now());
-            if lane.in_flight == 0 {
-                lane.oldest_admitted = None;
-            }
         }
     }
 }
 
-/// Try to admit one EXECUTE/SCREENSHOT job onto the lane of `conn_id`'s file.
+/// Try to admit one SCREENSHOT job onto the lane of `conn_id`'s file.
 ///
-/// Returns an `AdmitGuard` holding the slot open until it drops, or a
-/// `BusyInfo` when the lane already holds `max_inflight` jobs. This is the
-/// one shared admission-control path: `ops::run_execute` and
-/// `ops::run_screenshot` both call it, and both are in turn shared by the
-/// MCP tools, `POST /job`, and the filesystem bridge, so a caller on any of
-/// the three transports gets the same `busy` response under load. STATUS and
-/// GET_SELECTION never call this, by design: a health check or a read must
-/// never queue behind a saturated mutation lane. A connection that is
-/// already gone is admitted with no lane: its job then fails as
-/// "not connected" without ever reaching a plugin.
-pub(crate) fn try_admit(state: &Arc<AppState>, conn_id: u64) -> Result<AdmitGuard, BusyInfo> {
+/// Screenshots keep the admission rule from before the write queue: at most
+/// `max_inflight` jobs out per file, counting the write job that holds the
+/// slot; one more gets `busy` at once. Write jobs never call this: they wait
+/// for the file's write slot (`lane::enter_write`). STATUS and GET_SELECTION
+/// never call either. A connection that is already gone is admitted with no
+/// lane: its job then fails as "not connected" without reaching a plugin.
+pub(crate) fn try_admit_read(state: &Arc<AppState>, conn_id: u64) -> Result<ReadGuard, BusyInfo> {
     let Some(cell) = state.lane_of(conn_id) else {
-        return Ok(AdmitGuard { lane: None });
+        return Ok(ReadGuard { lane: None });
     };
     let mut lane = cell.lock();
-    if lane.in_flight >= state.max_inflight {
-        let queue_depth = lane.in_flight;
-        let retry_after_ms = (BASE_RETRY_AFTER_MS * queue_depth as u64).min(MAX_RETRY_AFTER_MS);
+    let out = lane.reads_out + usize::from(lane.write_busy);
+    if out >= state.max_inflight {
         return Err(BusyInfo {
-            queue_depth,
-            retry_after_ms,
+            queue_depth: out,
+            retry_after_ms: (BASE_RETRY_AFTER_MS * out as u64).min(MAX_RETRY_AFTER_MS),
         });
     }
-    lane.in_flight += 1;
-    if lane.oldest_admitted.is_none() {
-        lane.oldest_admitted = Some(Instant::now());
-    }
+    lane.reads_out += 1;
     drop(lane);
-    Ok(AdmitGuard { lane: Some(cell) })
+    Ok(ReadGuard { lane: Some(cell) })
+}
+
+/// Removes `cell` from `lanes` when it is still the entry for its key.
+fn remove_lane_entry(lanes: &RwLock<HashMap<String, Arc<LaneCell>>>, cell: &Arc<LaneCell>) {
+    if cell.key.is_empty() {
+        return;
+    }
+    let mut lanes = lanes.write().unwrap_or_else(|e| e.into_inner());
+    if lanes.get(&cell.key).is_some_and(|c| Arc::ptr_eq(c, cell)) {
+        lanes.remove(&cell.key);
+    }
 }
 
 /// An active plugin connection.
@@ -289,8 +294,8 @@ pub struct AppState {
     /// frame, tagged with the connection it was sent on) and its admission
     /// counters. Read-locked for one hash lookup per job; write-locked only
     /// when a file's first connection names it or its last one closes.
-    lanes: RwLock<HashMap<String, Arc<LaneCell>>>,
-    /// Admission-control cap per file, read once at construction from
+    lanes: Arc<RwLock<HashMap<String, Arc<LaneCell>>>>,
+    /// Screenshot admission cap per file, read once at construction from
     /// `TURBOFIG_MAX_INFLIGHT` (see `config::max_inflight_from_env`).
     max_inflight: usize,
     /// When any plugin connection last closed, regardless of which file. Used
@@ -346,7 +351,7 @@ impl AppState {
             job_log: None,
             token_restore_last_error: Mutex::new(None),
             token_restore_gave_up: std::sync::atomic::AtomicBool::new(false),
-            lanes: RwLock::new(HashMap::new()),
+            lanes: Arc::new(RwLock::new(HashMap::new())),
             max_inflight,
             last_disconnect: Mutex::new(None),
         }
@@ -380,7 +385,7 @@ impl AppState {
 
     /// Create a new AppState exactly like `with_timeout`, but with an
     /// explicit admission-control cap instead of reading
-    /// `TURBOFIG_MAX_INFLIGHT`. Lets a test exercise `try_admit`'s `busy`
+    /// `TURBOFIG_MAX_INFLIGHT`. Lets a test exercise `try_admit_read`'s `busy`
     /// rejection deterministically, regardless of the process environment.
     pub fn with_timeout_and_max_inflight(d: Duration, max_inflight: usize) -> Self {
         Self::build(d, None, random_token_hex(), None, max_inflight)
@@ -513,8 +518,14 @@ impl AppState {
 
     /// Marks the daemon as draining (true) or accepting work again (false).
     /// See the `draining` field doc for who sets this and why.
+    /// Starting a drain answers every queued write job `not_started`
+    /// (reason `draining`): those jobs were never sent, and the drain must
+    /// not wait for them.
     pub fn set_draining(&self, value: bool) {
         self.draining.store(value, Ordering::SeqCst);
+        if value {
+            self.fail_all_waiters(crate::lane::Refusal::Draining);
+        }
     }
 
     /// True once `set_draining(true)` has been called. `resolve_route`
@@ -534,9 +545,14 @@ impl AppState {
     /// request does the real work, and the other's response just reports
     /// that a restart was already in progress.
     pub(crate) fn try_begin_draining(&self) -> bool {
-        self.draining
+        let began = self
+            .draining
             .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
-            .is_ok()
+            .is_ok();
+        if began {
+            self.fail_all_waiters(crate::lane::Refusal::Draining);
+        }
+        began
     }
 
     /// Records that a `stop` has been requested. Idempotent and independent
@@ -632,8 +648,11 @@ impl AppState {
     }
 
     /// Takes `conn_id` out of `cell`. A named lane left with no connection
-    /// is closed and removed from `lanes`. Returns the pending entries
-    /// `conn_id` owned when `keep_pending` is set; drops them otherwise.
+    /// is closed and removed from `lanes`, unless write jobs wait in it:
+    /// then it stays open for `RECONNECT_GRACE`, so a UI reconnect (a new
+    /// connection with the same `fileKey`) takes the waiters over. Returns
+    /// the pending entries `conn_id` owned when `keep_pending` is set; drops
+    /// them otherwise.
     fn detach_from_lane(
         &self,
         cell: &Arc<LaneCell>,
@@ -647,18 +666,48 @@ impl AppState {
             Vec::new()
         };
         lane.remove_conn(conn_id);
-        let empty = lane.conns.is_empty();
-        if empty {
-            lane.closed = true;
+        if !lane.conns.is_empty() {
+            return moved;
         }
+        let runtime = tokio::runtime::Handle::try_current().ok();
+        if cell.key.is_empty() || lane.queue.is_empty() || runtime.is_none() {
+            lane.close();
+            drop(lane);
+            remove_lane_entry(&self.lanes, cell);
+            return moved;
+        }
+        lane.orphan_epoch += 1;
+        let epoch = lane.orphan_epoch;
         drop(lane);
-        if empty && !cell.key.is_empty() {
-            let mut lanes = self.lanes.write().unwrap_or_else(|e| e.into_inner());
-            if lanes.get(&cell.key).is_some_and(|c| Arc::ptr_eq(c, cell)) {
-                lanes.remove(&cell.key);
-            }
+        let lanes = self.lanes.clone();
+        let cell = cell.clone();
+        if let Some(rt) = runtime {
+            rt.spawn(async move {
+                tokio::time::sleep(RECONNECT_GRACE).await;
+                let mut lane = cell.lock();
+                if lane.conns.is_empty() && lane.orphan_epoch == epoch && !lane.closed {
+                    lane.close();
+                    drop(lane);
+                    remove_lane_entry(&lanes, &cell);
+                }
+            });
         }
         moved
+    }
+
+    /// Answers every write job waiting on any file with `reason`. The jobs
+    /// were never sent.
+    fn fail_all_waiters(&self, reason: crate::lane::Refusal) {
+        let cells: Vec<Arc<LaneCell>> = self
+            .lanes
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .values()
+            .cloned()
+            .collect();
+        for cell in cells {
+            cell.lock().fail_waiters(reason);
+        }
     }
 
     /// Update the file_key and name for an existing connection.
@@ -716,6 +765,8 @@ impl AppState {
                 let mut lane = new_lane.lock();
                 lane.add_conn(conn_id, conn.tx.clone());
                 lane.pending.extend(moved);
+                // A reconnect takes over write jobs that waited in the gap.
+                crate::lane::pump(&new_lane, &mut lane);
             }
             conn.file_key = file_key;
             conn.name = name;
@@ -930,6 +981,9 @@ impl AppState {
                 if stats.in_flight > 0 {
                     map.insert("inFlight".to_owned(), Value::from(stats.in_flight));
                 }
+                if stats.queued > 0 {
+                    map.insert("queued".to_owned(), Value::from(stats.queued));
+                }
                 if let Some(age) = stats.oldest_pending_age_ms {
                     map.insert("oldestPendingAgeMs".to_owned(), Value::from(age));
                 }
@@ -951,6 +1005,7 @@ impl AppState {
             return QueueStats {
                 pending_jobs: 0,
                 in_flight: 0,
+                queued: 0,
                 oldest_pending_age_ms: None,
                 last_job_completed_ago_ms: None,
                 saturated: false,
@@ -959,17 +1014,19 @@ impl AppState {
         let lane = cell.lock();
         let pending_jobs = lane.pending.len();
         let oldest = lane.pending.values().map(|e| e.registered_at).min();
-        let in_flight = lane.in_flight;
+        let in_flight = lane.reads_out + usize::from(lane.write_busy);
+        let queued = lane.queue.len();
         let last_completed = lane.last_completed;
         drop(lane);
 
         QueueStats {
             pending_jobs,
             in_flight,
+            queued,
             oldest_pending_age_ms: oldest.map(|i| now.duration_since(i).as_millis() as u64),
             last_job_completed_ago_ms: last_completed
                 .map(|i| now.duration_since(i).as_millis() as u64),
-            saturated: in_flight >= self.max_inflight,
+            saturated: in_flight >= self.max_inflight || queued >= crate::lane::MAX_QUEUED_PER_FILE,
         }
     }
 
@@ -1648,14 +1705,14 @@ mod tests {
     #[test]
     fn try_admit_allows_up_to_max_inflight_then_rejects_as_busy() {
         let (state, ids) = admission_state(2, &["fk1"]);
-        let g1 = try_admit(&state, ids[0]).expect("first admit must succeed");
-        let g2 = try_admit(&state, ids[0]).expect("second admit must succeed");
+        let g1 = try_admit_read(&state, ids[0]).expect("first admit must succeed");
+        let g2 = try_admit_read(&state, ids[0]).expect("second admit must succeed");
         let busy =
-            try_admit(&state, ids[0]).expect_err("third admit on the same lane must be busy");
+            try_admit_read(&state, ids[0]).expect_err("third admit on the same lane must be busy");
         assert_eq!(busy.queue_depth, 2);
         assert!(busy.retry_after_ms > 0);
         drop(g1);
-        let g3 = try_admit(&state, ids[0]).expect("a released slot must be admittable again");
+        let g3 = try_admit_read(&state, ids[0]).expect("a released slot must be admittable again");
         drop(g2);
         drop(g3);
     }
@@ -1663,16 +1720,16 @@ mod tests {
     #[test]
     fn try_admit_tracks_each_file_independently() {
         let (state, ids) = admission_state(1, &["fk1", "fk2"]);
-        let _g1 = try_admit(&state, ids[0]).expect("file 1 admits");
-        let _g2 = try_admit(&state, ids[1]).expect("file 2's lane is independent of file 1's");
+        let _g1 = try_admit_read(&state, ids[0]).expect("file 1 admits");
+        let _g2 = try_admit_read(&state, ids[1]).expect("file 2's lane is independent of file 1's");
     }
 
     #[test]
     fn two_windows_on_one_file_share_one_lane() {
         let (state, ids) = admission_state(1, &["dup", "dup"]);
-        let _g1 = try_admit(&state, ids[0]).expect("first window admits");
+        let _g1 = try_admit_read(&state, ids[0]).expect("first window admits");
         assert!(
-            try_admit(&state, ids[1]).is_err(),
+            try_admit_read(&state, ids[1]).is_err(),
             "the second window's job counts against the same file lane"
         );
     }
@@ -1684,7 +1741,7 @@ mod tests {
         assert_eq!(stats_before.in_flight, 0);
         assert!(stats_before.last_job_completed_ago_ms.is_none());
 
-        let guard = try_admit(&state, ids[0]).expect("admit must succeed");
+        let guard = try_admit_read(&state, ids[0]).expect("admit must succeed");
         assert_eq!(state.queue_stats(ids[0]).in_flight, 1);
         drop(guard);
 
@@ -1697,7 +1754,7 @@ mod tests {
     fn queue_stats_saturated_matches_the_configured_max_inflight() {
         let (state, ids) = admission_state(1, &["fk1"]);
         assert!(!state.queue_stats(ids[0]).saturated);
-        let _guard = try_admit(&state, ids[0]).expect("admit must succeed");
+        let _guard = try_admit_read(&state, ids[0]).expect("admit must succeed");
         assert!(state.queue_stats(ids[0]).saturated);
     }
 

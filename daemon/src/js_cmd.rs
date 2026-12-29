@@ -23,7 +23,27 @@ const SLOW_POLL: Duration = Duration::from_millis(20);
 /// Largest result file this command reads (a sanity bound, not a daemon limit).
 const MAX_RESULT_BYTES: u64 = 256 * 1024 * 1024;
 
-const USAGE: &str = "usage: turbofig js [--file <fileKey>] [--timeout <seconds>] <<'EOF'\n<JS code, or a job JSON object with an \"op\" field>\nEOF";
+const USAGE: &str = "usage: turbofig js [--file <fileKey>] [--client <role>] [--timeout <seconds>] [--max-wait <seconds>] <<'EOF'\n<JS code, or a job JSON object with an \"op\" field>\nEOF";
+
+/// The per-call fields `turbofig js` adds to a job from its flags.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct JobFlags<'a> {
+    /// `--file`: the target `fileKey`.
+    pub file_key: Option<&'a str>,
+    /// `--timeout`: the run budget (`timeoutMs`), execute and screenshot.
+    pub timeout_ms: Option<u64>,
+    /// `--max-wait`: the queue wait (`maxWaitMs`), execute only.
+    pub max_wait_ms: Option<u64>,
+    /// `--client` or `TURBOFIG_CLIENT`: the caller's role, execute and
+    /// screenshot.
+    pub client: Option<&'a str>,
+}
+
+/// True for a client role the daemon accepts: 1 to 64 printable ASCII
+/// characters.
+pub fn client_is_valid(c: &str) -> bool {
+    !c.is_empty() && c.len() <= 64 && c.bytes().all(|b| (0x20..0x7f).contains(&b))
+}
 
 /// Builds the job from stdin text. A JSON object with a string `op` field is
 /// a ready job and is sent as given (`fileKey` is added when `--file` is set
@@ -33,30 +53,72 @@ const USAGE: &str = "usage: turbofig js [--file <fileKey>] [--timeout <seconds>]
 /// `fileKey`: a `timeoutMs` already in the job wins. Only `execute` and
 /// `screenshot` jobs take it.
 pub fn build_job(stdin: &str, file_key: Option<&str>, timeout_ms: Option<u64>) -> Value {
+    build_job_with(
+        stdin,
+        &JobFlags {
+            file_key,
+            timeout_ms,
+            ..Default::default()
+        },
+    )
+}
+
+/// `build_job` with every flag. A field already in the job wins over its
+/// flag. `client` goes on `execute` and `screenshot` jobs, `maxWaitMs` on
+/// `execute` jobs only (only write jobs wait in the daemon's queue).
+pub fn build_job_with(stdin: &str, flags: &JobFlags) -> Value {
     let trimmed = stdin.trim();
     if trimmed.starts_with('{') {
         if let Ok(Value::Object(mut map)) = serde_json::from_str::<Value>(trimmed) {
             if let Some(op) = map.get("op").and_then(Value::as_str).map(str::to_owned) {
-                if let Some(key) = file_key {
+                if let Some(key) = flags.file_key {
                     map.entry("fileKey").or_insert_with(|| json!(key));
                 }
-                if let Some(ms) =
-                    timeout_ms.filter(|_| matches!(op.as_str(), "execute" | "screenshot"))
-                {
+                let runs = matches!(op.as_str(), "execute" | "screenshot");
+                if let Some(ms) = flags.timeout_ms.filter(|_| runs) {
                     map.entry("timeoutMs").or_insert_with(|| json!(ms));
+                }
+                if let Some(ms) = flags.max_wait_ms.filter(|_| op == "execute") {
+                    map.entry("maxWaitMs").or_insert_with(|| json!(ms));
+                }
+                if let Some(c) = flags.client.filter(|_| runs) {
+                    map.entry("client").or_insert_with(|| json!(c));
                 }
                 return Value::Object(map);
             }
         }
     }
     let mut job = json!({"op": "execute", "code": stdin});
-    if let Some(key) = file_key {
+    if let Some(key) = flags.file_key {
         job["fileKey"] = json!(key);
     }
-    if let Some(ms) = timeout_ms {
+    if let Some(ms) = flags.timeout_ms {
         job["timeoutMs"] = json!(ms);
     }
+    if let Some(ms) = flags.max_wait_ms {
+        job["maxWaitMs"] = json!(ms);
+    }
+    if let Some(c) = flags.client {
+        job["client"] = json!(c);
+    }
     job
+}
+
+/// How long a job may wait in the daemon's write queue before it is sent:
+/// its clamped `maxWaitMs`, else the daemon default. Zero for every op but
+/// `execute`, which never queues.
+fn job_queue_wait(job: &Value) -> Duration {
+    if job.get("op").and_then(Value::as_str) != Some("execute") {
+        return Duration::ZERO;
+    }
+    let ms = job
+        .get("maxWaitMs")
+        .and_then(Value::as_u64)
+        .unwrap_or(crate::ops::DEFAULT_MAX_WAIT_MS);
+    Duration::from_millis(ms.clamp(
+        crate::ops::MIN_CALL_TIMEOUT_MS,
+        crate::ops::MAX_CALL_TIMEOUT_MS,
+    ))
 }
 
 /// The per-call run budget a job carries, clamped like the daemon clamps it.
@@ -491,7 +553,11 @@ fn execute(
     wait: Duration,
     alive: &mut dyn FnMut() -> bool,
 ) -> (Vec<u8>, i32) {
-    execute_with(dir, text, file_key, shot, None, None, wait, alive, None)
+    let flags = JobFlags {
+        file_key,
+        ..Default::default()
+    };
+    execute_with(dir, text, &flags, shot, None, wait, alive, None)
 }
 
 /// `execute` with an optional claim grace for each job (Legacy mode).
@@ -499,15 +565,14 @@ fn execute(
 fn execute_with(
     dir: &Path,
     text: &str,
-    file_key: Option<&str>,
+    flags: &JobFlags,
     shot: bool,
     shot_dim: Option<u32>,
-    timeout_ms: Option<u64>,
     wait: Duration,
     alive: &mut dyn FnMut() -> bool,
     claim_grace: Option<Duration>,
 ) -> (Vec<u8>, i32) {
-    let job = build_job(text, file_key, timeout_ms);
+    let job = build_job_with(text, flags);
     if shot && job["op"] != json!("execute") {
         eprintln!("turbofig js: --shot works only with JS code or an execute job");
         return (Vec::new(), 2);
@@ -1024,17 +1089,21 @@ fn stdin_wait() -> Duration {
         .unwrap_or(STDIN_FIRST_BYTE_WAIT)
 }
 
-/// How long to wait for a result: the job's own run budget when it has one,
-/// else the timeout the daemon recorded in its lock file (`lock_timeout`),
-/// else this process's environment for a legacy daemon. The daemon's grace
-/// and the margin come on top, so the daemon's own timeout result arrives
-/// first.
+/// How long to wait for a result: the job's queue wait (`queue_wait`, see
+/// `job_queue_wait`) plus its run budget. The run budget is the job's own
+/// when it has one, else the timeout the daemon recorded in its lock file
+/// (`lock_timeout`), else this process's environment for a legacy daemon.
+/// The daemon's grace and the margin come on top, so the daemon's own
+/// answer (a result, `not_started` with reason `max_wait`, or a timeout)
+/// always arrives first. With the defaults (60 s queue, 30 s run) the wait
+/// is 96 s: under the 120 s an agent's shell tool allows one command.
 fn result_wait(
     mode: Mode,
     lock_timeout: Option<Duration>,
     call_timeout: Option<Duration>,
+    queue_wait: Duration,
 ) -> Duration {
-    let extra = DAEMON_GRACE + WAIT_MARGIN;
+    let extra = DAEMON_GRACE + WAIT_MARGIN + queue_wait;
     match (mode, call_timeout) {
         (_, Some(t)) => t + extra,
         (Mode::Locked | Mode::Unlocked(_), None) => {
@@ -1051,11 +1120,11 @@ fn serve(
     dir: &Path,
     mode: Mode,
     text: &str,
-    file_key: Option<&str>,
+    flags: &JobFlags,
     shot: bool,
     shot_dim: Option<u32>,
-    timeout_ms: Option<u64>,
     call_timeout: Option<Duration>,
+    queue_wait: Duration,
 ) -> (Vec<u8>, i32) {
     // The wait follows the per-call run budget when the job has one, else the
     // timeout the daemon recorded, not this process's environment (an
@@ -1064,6 +1133,7 @@ fn serve(
         mode,
         crate::secure_fs::read_lock_request_timeout(dir),
         call_timeout,
+        queue_wait,
     );
     // An unlocked daemon is watched by pid and by its port. The pid alone can
     // be reused. The port connect is cached for `PORT_CHECK_EVERY`.
@@ -1088,10 +1158,9 @@ fn serve(
     execute_with(
         dir,
         text,
-        file_key,
+        flags,
         shot,
         shot_dim,
-        timeout_ms,
         wait,
         &mut alive,
         claim_grace,
@@ -1110,16 +1179,28 @@ fn exit_with_bridge_error(msg: &str) -> i32 {
 /// (with `--shot`, line 1 only: a failed screenshot is a `shot_failed` line
 /// on exit 0), 1 no result (always with one JSON line on stdout: `not_started`,
 /// `started_unknown` or `bridge_error`), 2 a usage error (message on stderr).
+#[allow(clippy::too_many_arguments)]
 pub fn run(
     file_key: Option<&str>,
     shot: bool,
     shot_dim: Option<u32>,
     timeout_secs: Option<u64>,
+    max_wait_secs: Option<u64>,
+    client: Option<&str>,
     dir_arg: Option<&str>,
     guide: bool,
 ) -> i32 {
     if guide {
         return run_guide(dir_arg);
+    }
+    // `--client` wins over `TURBOFIG_CLIENT`; an empty variable means unset.
+    let env_client = std::env::var("TURBOFIG_CLIENT")
+        .ok()
+        .filter(|c| !c.is_empty());
+    let client = client.or(env_client.as_deref());
+    if let Some(c) = client.filter(|c| !client_is_valid(c)) {
+        eprintln!("turbofig js: --client must be 1 to 64 printable ASCII characters, got {c:?}");
+        return 2;
     }
     let stdin = std::io::stdin();
     if stdin.is_terminal() {
@@ -1152,8 +1233,13 @@ pub fn run(
         return 2;
     }
     // Check usage errors before the daemon starts.
-    let timeout_ms = timeout_secs.map(|s| s.saturating_mul(1000));
-    let probe = build_job(&text, file_key, timeout_ms);
+    let flags = JobFlags {
+        file_key,
+        timeout_ms: timeout_secs.map(|s| s.saturating_mul(1000)),
+        max_wait_ms: max_wait_secs.map(|s| s.saturating_mul(1000)),
+        client,
+    };
+    let probe = build_job_with(&text, &flags);
     if shot && probe["op"] != json!("execute") {
         eprintln!("turbofig js: --shot works only with JS code or an execute job");
         return 2;
@@ -1166,6 +1252,7 @@ pub fn run(
         return 2;
     }
     let call_timeout = job_timeout(&probe);
+    let queue_wait = job_queue_wait(&probe);
     drop(probe);
     let (dir, default_folder) = match resolve_dir(dir_arg) {
         Ok(d) => d,
@@ -1185,11 +1272,11 @@ pub fn run(
         &dir,
         mode,
         &text,
-        file_key,
+        &flags,
         shot,
         shot_dim,
-        timeout_ms,
         call_timeout,
+        queue_wait,
     );
     let mut stdout = std::io::stdout().lock();
     let _ = stdout.write_all(&out);
@@ -1245,11 +1332,11 @@ fn run_guide(dir_arg: Option<&str>) -> i32 {
         &dir,
         mode,
         "{\"op\":\"files\"}",
-        None,
+        &JobFlags::default(),
         false,
         None,
         None,
-        None,
+        Duration::ZERO,
     );
     let listed = parse_files(&out);
     let dir_text = dir.display().to_string();
@@ -1373,19 +1460,70 @@ mod tests {
     fn the_wait_follows_the_per_call_budget_plus_grace_and_margin() {
         let lock = Some(Duration::from_secs(30));
         let extra = Duration::from_secs(6);
+        let z = Duration::ZERO;
         assert_eq!(
-            result_wait(Mode::Locked, lock, None),
+            result_wait(Mode::Locked, lock, None, z),
             Duration::from_secs(30) + extra
         );
         assert_eq!(
-            result_wait(Mode::Locked, lock, Some(Duration::from_secs(120))),
+            result_wait(Mode::Locked, lock, Some(Duration::from_secs(120)), z),
             Duration::from_secs(120) + extra
         );
         assert_eq!(
-            result_wait(Mode::Unlocked(1), None, Some(Duration::from_secs(2))),
+            result_wait(Mode::Unlocked(1), None, Some(Duration::from_secs(2)), z),
             Duration::from_secs(2) + extra
         );
-        assert_eq!(result_wait(Mode::Locked, None, None), FALLBACK_WAIT);
+        assert_eq!(result_wait(Mode::Locked, None, None, z), FALLBACK_WAIT);
+    }
+
+    #[test]
+    fn the_default_wait_covers_the_queue_and_stays_under_100_s() {
+        // Audit must-change 1: an agent's shell tool kills a command at
+        // 120 s, so the default total wait must stay under about 100 s.
+        let job = build_job("return 1", None, None);
+        let wait = result_wait(
+            Mode::Locked,
+            Some(Duration::from_secs(30)),
+            job_timeout(&job),
+            job_queue_wait(&job),
+        );
+        assert_eq!(wait, Duration::from_secs(96));
+        assert!(wait < Duration::from_secs(100));
+        // A job's own maxWaitMs sets the queue part; other ops never queue.
+        let job = json!({"op": "execute", "code": "1", "maxWaitMs": 5000});
+        assert_eq!(job_queue_wait(&job), Duration::from_secs(5));
+        assert_eq!(job_queue_wait(&json!({"op": "screenshot"})), Duration::ZERO);
+        assert_eq!(
+            job_queue_wait(&json!({"op": "execute", "maxWaitMs": 1})),
+            Duration::from_secs(1)
+        );
+    }
+
+    #[test]
+    fn client_and_max_wait_flags_set_their_fields_and_never_override_the_job() {
+        let flags = JobFlags {
+            client: Some("builder"),
+            max_wait_ms: Some(20_000),
+            ..Default::default()
+        };
+        let job = build_job_with("return 1", &flags);
+        assert_eq!(job["client"], json!("builder"));
+        assert_eq!(job["maxWaitMs"], json!(20_000));
+        let job = build_job_with("{\"op\":\"screenshot\"}", &flags);
+        assert_eq!(job["client"], json!("builder"));
+        assert!(job.get("maxWaitMs").is_none(), "screenshots never queue");
+        let job = build_job_with("{\"op\":\"status\"}", &flags);
+        assert_eq!(job, json!({"op": "status"}));
+        let job = build_job_with(
+            "{\"op\":\"execute\",\"code\":\"1\",\"client\":\"mine\",\"maxWaitMs\":3000}",
+            &flags,
+        );
+        assert_eq!(job["client"], json!("mine"));
+        assert_eq!(job["maxWaitMs"], json!(3_000));
+        assert!(client_is_valid("reviewer-2"));
+        assert!(!client_is_valid(""));
+        assert!(!client_is_valid("a\tb"));
+        assert!(!client_is_valid(&"x".repeat(65)));
     }
 
     #[test]
@@ -2033,10 +2171,9 @@ mod tests {
         let (_, c) = execute_with(
             &dir,
             "return x;",
-            None,
+            &JobFlags::default(),
             true,
             Some(1600),
-            None,
             WAIT,
             &mut || true,
             None,

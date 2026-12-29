@@ -92,12 +92,24 @@ pub enum Command {
             value_parser = clap::value_parser!(u64).range(1..=600)
         )]
         timeout: Option<u64>,
+        /// Longest this job waits for the file's write slot, in seconds (1
+        /// to 600). Default 60. A `maxWaitMs` in the job JSON wins.
+        #[arg(
+            long = "max-wait",
+            value_name = "SECONDS",
+            value_parser = clap::value_parser!(u64).range(1..=600)
+        )]
+        max_wait: Option<u64>,
+        /// Your role, for fair turns between agents on one file (wins over
+        /// TURBOFIG_CLIENT). Agents with no role share one turn.
+        #[arg(long, value_name = "ROLE")]
+        client: Option<String>,
         /// Use this bridge folder (wins over TURBOFIG_BRIDGE_DIR and the default).
         #[arg(long)]
         dir: Option<String>,
         /// Print the agent guide (live version, binary, bridge folder and
         /// connected files) and exit. Reads no stdin.
-        #[arg(long, conflicts_with_all = ["file", "shot", "timeout"])]
+        #[arg(long, conflicts_with_all = ["file", "shot", "timeout", "max_wait", "client"])]
         guide: bool,
     },
     /// Assemble (or refresh) the macOS app bundle. Manual-testing surface
@@ -1774,6 +1786,29 @@ mod shot_flag_tests {
         }
         assert!(timeout_of(&["--timeout"]).is_err());
         assert!(timeout_of(&["--guide", "--timeout", "5"]).is_err());
+    }
+
+    #[test]
+    fn max_wait_and_client_flags_parse() {
+        let parse = |args: &[&str]| {
+            let mut v = vec!["turbofig", "js"];
+            v.extend_from_slice(args);
+            Cli::try_parse_from(v).map(|c| match c.command {
+                Some(Command::Js {
+                    max_wait, client, ..
+                }) => (max_wait, client),
+                other => panic!("expected js, got {other:?}"),
+            })
+        };
+        assert_eq!(parse(&[]).unwrap(), (None, None));
+        assert_eq!(
+            parse(&["--max-wait", "20", "--client", "builder"]).unwrap(),
+            (Some(20), Some("builder".to_owned()))
+        );
+        for bad in ["--max-wait=0", "--max-wait=601", "--max-wait=x"] {
+            assert_eq!(parse(&[bad]).unwrap_err().exit_code(), 2, "{bad}");
+        }
+        assert!(parse(&["--guide", "--client", "x"]).is_err());
     }
 
     #[test]

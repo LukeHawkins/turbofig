@@ -65,10 +65,37 @@ pub(crate) fn plugin_disconnected_json() -> Value {
     })
 }
 
+/// Builds the caller-facing JSON for a queued write job that was answered
+/// without being sent (`lane::Refusal`). Every case is safe to retry: the
+/// job never reached the plugin. `reason` tells the caller why.
+pub(crate) fn refusal_json(r: crate::lane::Refusal) -> Value {
+    use crate::lane::Refusal;
+    let (reason, error) = match r {
+        Refusal::MaxWait(waited) => (
+            "max_wait",
+            format!(
+                "waited {} s in the queue; did not run; safe to retry",
+                waited.as_secs()
+            ),
+        ),
+        Refusal::Draining => (
+            "draining",
+            "daemon is restarting; did not run; safe to retry".to_owned(),
+        ),
+        Refusal::Disconnected => return plugin_disconnected_json(),
+    };
+    serde_json::json!({
+        "ok": false,
+        "code": "not_started",
+        "reason": reason,
+        "error": error
+    })
+}
+
 /// Builds the caller-facing JSON for an admission-control rejection (see
-/// `state::try_admit`). `queue_depth` is how many jobs are already admitted
-/// on the lane that rejected this one; `retry_after_ms` is the daemon's own
-/// backoff hint, scaled by that depth.
+/// `state::try_admit_read`, and a full write queue). `queue_depth` is how
+/// many jobs are already admitted or queued on the lane that rejected this
+/// one; `retry_after_ms` is the daemon's own backoff hint.
 pub(crate) fn busy_json(queue_depth: usize, retry_after_ms: u64) -> Value {
     serde_json::json!({
         "ok": false,
@@ -323,6 +350,23 @@ mod tests {
         let v = plugin_disconnected_json();
         assert_eq!(v["ok"], json!(false));
         assert_eq!(v["code"], json!("plugin_disconnected"));
+    }
+
+    #[test]
+    fn refusal_json_says_not_started_with_a_reason() {
+        use crate::lane::Refusal;
+        let v = refusal_json(Refusal::MaxWait(Duration::from_millis(60_400)));
+        assert_eq!(v["code"], json!("not_started"));
+        assert_eq!(v["reason"], json!("max_wait"));
+        assert_eq!(
+            v["error"],
+            json!("waited 60 s in the queue; did not run; safe to retry")
+        );
+        assert_eq!(refusal_json(Refusal::Draining)["reason"], json!("draining"));
+        assert_eq!(
+            refusal_json(Refusal::Disconnected),
+            plugin_disconnected_json()
+        );
     }
 
     #[test]

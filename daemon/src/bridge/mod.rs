@@ -739,8 +739,10 @@ async fn delete_stale_result(outbox: &Path, job_id: &str) {
 /// whatever `X-Turbofig-Session` header the caller sent (see
 /// `mcp::job_session_id`), which is how the stdio MCP proxy (`proxy.rs`)
 /// gets the same per-session fileKey pairing an HTTP MCP session gets from
-/// its `mcp-session-id` header. `ctx.client` names the caller in the job
-/// log. A per-call `timeoutMs` in the job overrides `ctx.timeout`.
+/// its `mcp-session-id` header. `ctx.client` names the caller for the fair
+/// write queue and the job log; a `client` field in the job wins over it. A
+/// per-call `timeoutMs` in the job overrides `ctx.timeout`, and `maxWaitMs`
+/// sets the queue wait.
 pub(crate) async fn process_job(
     job: Job,
     state: &Arc<AppState>,
@@ -754,6 +756,8 @@ pub(crate) async fn process_job(
         Job::Execute(p) => {
             let ctx = CallCtx {
                 timeout: p.timeout_ms.map(Duration::from_millis),
+                max_wait: p.max_wait_ms.map(Duration::from_millis),
+                client: p.client.as_deref().or(ctx.client),
                 ..ctx
             };
             crate::ops::run_execute(state, &ctx, p.file_key.as_deref(), &p.code).await
@@ -771,6 +775,7 @@ pub(crate) async fn process_job(
         Job::Screenshot(p) => {
             let ctx = CallCtx {
                 timeout: p.timeout_ms.map(Duration::from_millis),
+                client: p.client.as_deref().or(ctx.client),
                 ..ctx
             };
             crate::ops::run_screenshot(

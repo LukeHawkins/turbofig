@@ -42,7 +42,8 @@ pub struct JobRecord {
     pub op: &'static str,
     /// The `fileKey` the job ran against.
     pub file: String,
-    /// Who made the call (`mcp:<id>` or `job:<id>`). `None` is omitted.
+    /// Who made the call (`mcp:<id>`, `job:<id>` or a job's `client` role).
+    /// `None` is omitted.
     pub client: Option<String>,
     /// The plugin request id. 0 when the call ended before a request was sent.
     pub id: u64,

@@ -20,7 +20,7 @@ use std::sync::Arc;
 ///   (see `plugin_call::idempotency_error_json`). Read-only, so either is
 ///   always safe to retry regardless of which one comes back.
 ///
-/// GET_SELECTION never goes through admission control (`state::try_admit`):
+/// GET_SELECTION never goes through admission control or the write queue:
 /// a read must never queue behind a saturated EXECUTE/SCREENSHOT lane.
 ///
 /// `fields` adds named node properties to each item beyond the base seven.

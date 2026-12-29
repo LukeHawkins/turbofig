@@ -230,6 +230,8 @@ fn main() {
         file,
         shot,
         timeout,
+        max_wait,
+        client,
         dir,
         guide,
     }) = &cli.command
@@ -239,6 +241,8 @@ fn main() {
             shot.is_some(),
             shot.flatten(),
             *timeout,
+            *max_wait,
+            client.as_deref(),
             dir.as_deref(),
             *guide,
         ));

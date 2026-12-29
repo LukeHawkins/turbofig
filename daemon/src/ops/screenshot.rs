@@ -8,7 +8,7 @@ use crate::plugin_call::{
     busy_json, call_plugin, idempotency_error_json, plugin_disconnected_json, CallOutcome,
 };
 use crate::routing::{resolve_route_graced, route_error_to_json};
-use crate::state::{try_admit, AppState};
+use crate::state::{try_admit_read, AppState};
 use base64::engine::general_purpose::STANDARD as B64;
 use base64::Engine as _;
 use serde_json::{json, Value};
@@ -27,8 +27,8 @@ const MAX_SCALE: f64 = 4.0;
 /// Plugin replies with ok:false -> `{"ok":false,"code":"...","error":"..."}`.
 /// Timeout or mid-call disconnect -> `code":"not_started"`/`"started_unknown"`
 ///   (see `plugin_call::idempotency_error_json`).
-/// Lane already at the admission-control cap -> `code":"busy"` (see
-///   `state::try_admit`), without ever reaching the plugin.
+/// Lane already at the screenshot cap -> `code":"busy"` (see
+///   `state::try_admit_read`), without ever reaching the plugin.
 /// On success with return_mode "inline": returns `{"ok":true,"w":w,"h":h,"png":<base64>}`.
 /// On success with return_mode "file": decodes base64, writes to
 ///   `output_dir/<requestId>-<base36 millis>.png`, returns `{"ok":true,"path":"...","w":w,"h":h}`.
@@ -54,7 +54,7 @@ pub async fn run_screenshot(
         Err(e) => return route_error_to_json(e),
     };
 
-    let _admit = match try_admit(state, conn_id) {
+    let _admit = match try_admit_read(state, conn_id) {
         Ok(guard) => guard,
         Err(busy) => return busy_json(busy.queue_depth, busy.retry_after_ms),
     };

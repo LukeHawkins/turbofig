@@ -1,13 +1,15 @@
 //! `turbofig_execute`: run JavaScript in the Figma plugin context.
 
+use crate::lane::{enter_write, Enter};
 use crate::ops::budget::{read_budget_warning, with_warning};
 use crate::ops::span::JobSpan;
 use crate::ops::{budget_ms, CallCtx};
 use crate::plugin_call::{
-    busy_json, call_plugin, idempotency_error_json, plugin_disconnected_json, CallOutcome,
+    busy_json, call_plugin, idempotency_error_json, plugin_disconnected_json, refusal_json,
+    CallOutcome,
 };
 use crate::routing::{resolve_route_graced, route_error_to_json};
-use crate::state::{try_admit, AppState};
+use crate::state::{AppState, MAX_RETRY_AFTER_MS};
 use serde_json::{json, Value};
 use std::sync::Arc;
 use std::time::Duration;
@@ -25,15 +27,23 @@ const EXECUTE_GRACE: Duration = Duration::from_millis(1_000);
 /// `ctx.timeout` sets this call's run budget (clamped to 1 s to 10 min); the
 /// daemon default applies when it is `None`.
 ///
+/// The daemon sends one EXECUTE at a time per file (DECISIONS #56). On a
+/// free file the job goes out at once, with no wait and no channel. Else it
+/// waits in the file's fair queue (`lane.rs`, keyed by `ctx.client`) for at
+/// most `ctx.max_wait()`. The run budget starts when the job is sent, so a
+/// job that waited keeps its full budget.
+///
 /// No plugin connected -> `{"ok":false,"code":"plugin_disconnected","error":"no plugin connected"}`.
 /// Plugin replies -> pass the RESULT through, plus the plugin's own `code`
 ///   when it is `ok:false` (default `"script_error"` if the plugin sent none).
 /// Timeout or mid-call disconnect -> `code":"not_started"` when no STARTED
 ///   frame ever arrived for this job, `"started_unknown"` when one did (see
 ///   `plugin_call::idempotency_error_json`).
-/// Lane already at the admission-control cap -> `code":"busy"` with a
-///   `queueDepth` and a `retryAfterMs` hint, without ever reaching the
-///   plugin (see `state::try_admit`).
+/// Queue answered without sending -> `code":"not_started"` with a `reason`
+///   (`max_wait`, `draining`), or `plugin_disconnected`
+///   when the file closed (see `plugin_call::refusal_json`).
+/// File queue full (a memory bound) -> `code":"busy"` with a `queueDepth`
+///   and a `retryAfterMs` hint, without ever reaching the plugin.
 ///
 /// Reused by both `turbofig_execute` (MCP) and the filesystem bridge.
 pub async fn run_execute(
@@ -44,16 +54,14 @@ pub async fn run_execute(
 ) -> Value {
     let entered = std::time::Instant::now();
     let session_id = ctx.session_id;
-    let (conn_id, tx, fk, _) = match resolve_route_graced(state, session_id, file_key).await {
+    let (conn_id, _, fk, _) = match resolve_route_graced(state, session_id, file_key).await {
         Ok(r) => r,
         Err(e) => return route_error_to_json(e),
     };
 
-    let _admit = match try_admit(state, conn_id) {
-        Ok(guard) => guard,
-        Err(busy) => return busy_json(busy.queue_depth, busy.retry_after_ms),
+    let Some(cell) = state.lane_of(conn_id) else {
+        return plugin_disconnected_json();
     };
-
     let mut span = JobSpan::start(
         state,
         "execute",
@@ -62,6 +70,31 @@ pub async fn run_execute(
         entered,
         code.len() as u64,
     );
+    let admitted = match enter_write(&cell, ctx.client_key()) {
+        Enter::Ready(a) => a,
+        Enter::Wait(handle) => match handle.wait(ctx.max_wait()).await {
+            Ok(a) => a,
+            Err(r) => {
+                let reply = refusal_json(r);
+                span.finish(&reply);
+                return reply;
+            }
+        },
+        Enter::Busy(depth) => {
+            let reply = busy_json(depth, MAX_RETRY_AFTER_MS);
+            span.finish(&reply);
+            return reply;
+        }
+        Enter::Refused(r) => {
+            let reply = refusal_json(r);
+            span.finish(&reply);
+            return reply;
+        }
+    };
+    // Held until the reply: dropping it frees the slot for the next waiter.
+    let _slot = admitted.ticket;
+    let (conn_id, tx) = (admitted.conn_id, admitted.tx);
+
     let budget = ctx.run_budget(state.request_timeout);
     let request = json!({
         "type": "EXECUTE",
@@ -307,5 +340,168 @@ mod tests {
     async fn a_state_without_a_job_log_still_runs_jobs() {
         let v = run_with_reply(json!({"ok": true})).await;
         assert_eq!(v, json!({"ok": true}));
+    }
+
+    /// A named connection whose frames go to the returned receiver.
+    fn plugin_on(state: &Arc<AppState>, fk: &str) -> (u64, mpsc::UnboundedReceiver<String>) {
+        let (tx, rx) = mpsc::unbounded_channel::<String>();
+        let conn = state.add_connection(tx);
+        state.set_connection_info(conn, fk.to_owned(), fk.to_owned());
+        (conn, rx)
+    }
+
+    fn request_id(frame: &str) -> u64 {
+        let v: Value = serde_json::from_str(frame).expect("frame json");
+        v["requestId"].as_u64().expect("requestId")
+    }
+
+    async fn wait_for_queued(state: &Arc<AppState>, conn: u64, n: usize) {
+        for _ in 0..2_000 {
+            if state.queue_stats(conn).queued == n {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        panic!("queue never reached {n}");
+    }
+
+    #[tokio::test]
+    async fn write_jobs_go_out_one_at_a_time_and_each_gets_its_full_budget() {
+        // A 300 ms budget and jobs of 200 ms: sent all at once, the third
+        // would start 400 ms after it arrived. One at a time, each job's
+        // budget starts when it is sent, so all three finish ok.
+        let state = Arc::new(AppState::with_timeout(Duration::from_millis(300)));
+        let (conn, mut rx) = plugin_on(&state, "fk1");
+        let state2 = state.clone();
+        let plugin = tokio::spawn(async move {
+            let mut seen = 0;
+            while let Some(frame) = rx.recv().await {
+                // No second frame may arrive before this job is answered.
+                assert!(rx.is_empty(), "a second write was sent while one ran");
+                tokio::time::sleep(Duration::from_millis(200)).await;
+                assert!(rx.is_empty(), "a second write was sent while one ran");
+                state2.resolve(request_id(&frame), conn, json!({"ok": true}));
+                seen += 1;
+                if seen == 3 {
+                    return;
+                }
+            }
+        });
+        let calls: Vec<_> = (0..3)
+            .map(|i| {
+                let state = state.clone();
+                tokio::spawn(async move {
+                    let client = format!("c{i}");
+                    let ctx = CallCtx {
+                        client: Some(&client),
+                        ..Default::default()
+                    };
+                    run_execute(&state, &ctx, None, "return 1").await
+                })
+            })
+            .collect();
+        for c in calls {
+            assert_eq!(c.await.unwrap(), json!({"ok": true}));
+        }
+        plugin.await.unwrap();
+        assert_eq!(state.queue_stats(conn).queued, 0);
+    }
+
+    #[tokio::test]
+    async fn a_reconnect_takes_over_the_queued_jobs() {
+        // Must-change 2: the UI reconnects (a new connection, same fileKey).
+        // The job that waited is sent to the new connection, not failed.
+        let state = Arc::new(AppState::with_timeout(Duration::from_secs(5)));
+        let (conn1, mut rx1) = plugin_on(&state, "fk1");
+        let running = {
+            let state = state.clone();
+            tokio::spawn(async move { run_execute(&state, &CallCtx::default(), None, "1").await })
+        };
+        rx1.recv().await.expect("first job sent");
+        let queued = {
+            let state = state.clone();
+            tokio::spawn(
+                async move { run_execute(&state, &CallCtx::default(), Some("fk1"), "2").await },
+            )
+        };
+        wait_for_queued(&state, conn1, 1).await;
+        state.remove_connection(conn1);
+        // The running job's caller learns of the close; it never started.
+        assert_eq!(running.await.unwrap()["code"], json!("not_started"));
+        let (conn2, mut rx2) = plugin_on(&state, "fk1");
+        let frame = rx2
+            .recv()
+            .await
+            .expect("the queued job goes to the new window");
+        assert!(frame.contains("\"code\":\"2\""), "{frame}");
+        state.resolve(request_id(&frame), conn2, json!({"ok": true, "result": 2}));
+        assert_eq!(queued.await.unwrap(), json!({"ok": true, "result": 2}));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn queued_jobs_fail_as_disconnected_when_no_window_returns() {
+        let state = Arc::new(AppState::with_timeout(Duration::from_secs(5)));
+        let (conn1, mut rx1) = plugin_on(&state, "fk1");
+        let _running = {
+            let state = state.clone();
+            tokio::spawn(async move { run_execute(&state, &CallCtx::default(), None, "1").await })
+        };
+        rx1.recv().await.expect("first job sent");
+        let queued = {
+            let state = state.clone();
+            tokio::spawn(
+                async move { run_execute(&state, &CallCtx::default(), Some("fk1"), "2").await },
+            )
+        };
+        wait_for_queued(&state, conn1, 1).await;
+        state.remove_connection(conn1);
+        let v = queued.await.unwrap();
+        assert_eq!(v["code"], json!("plugin_disconnected"), "{v}");
+    }
+
+    #[tokio::test]
+    async fn a_drain_answers_queued_jobs_not_started_draining() {
+        // Must-change 6: a queued job never sent is answered at once.
+        let state = Arc::new(AppState::with_timeout(Duration::from_secs(5)));
+        let (conn, mut rx) = plugin_on(&state, "fk1");
+        let running = {
+            let state = state.clone();
+            tokio::spawn(async move { run_execute(&state, &CallCtx::default(), None, "1").await })
+        };
+        let frame = rx.recv().await.expect("first job sent");
+        let queued = {
+            let state = state.clone();
+            tokio::spawn(
+                async move { run_execute(&state, &CallCtx::default(), Some("fk1"), "2").await },
+            )
+        };
+        wait_for_queued(&state, conn, 1).await;
+        assert!(state.try_begin_draining());
+        let v = queued.await.unwrap();
+        assert_eq!(v["code"], json!("not_started"));
+        assert_eq!(v["reason"], json!("draining"));
+        // The running job is not touched by the drain.
+        state.resolve(request_id(&frame), conn, json!({"ok": true}));
+        assert_eq!(running.await.unwrap(), json!({"ok": true}));
+        assert!(rx.try_recv().is_err(), "the queued job was never sent");
+    }
+
+    #[tokio::test]
+    async fn a_queued_job_past_its_max_wait_is_not_started_and_never_sent() {
+        let state = Arc::new(AppState::with_timeout(Duration::from_secs(5)));
+        let (_conn, mut rx) = plugin_on(&state, "fk1");
+        let _running = {
+            let state = state.clone();
+            tokio::spawn(async move { run_execute(&state, &CallCtx::default(), None, "1").await })
+        };
+        rx.recv().await.expect("first job sent");
+        let ctx = CallCtx {
+            max_wait: Some(Duration::from_millis(1_000)),
+            ..Default::default()
+        };
+        let v = run_execute(&state, &ctx, Some("fk1"), "2").await;
+        assert_eq!(v["code"], json!("not_started"));
+        assert_eq!(v["reason"], json!("max_wait"));
+        assert!(rx.try_recv().is_err(), "the job was never sent");
     }
 }

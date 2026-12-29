@@ -18,6 +18,24 @@ Releases are listed below, newest first. Unreleased changes go under [Unreleased
   (1000 to 600000, default 30000) on MCP, `POST /job` and the file bridge.
   `turbofig js --timeout <seconds>` (1 to 600) sets it from the command line.
   A job that needs more than 30 s no longer needs a daemon-wide setting.
+- `turbofig js --client <role>` (or `TURBOFIG_CLIENT`, or a `client` field in
+  a bridge job) names an agent for fair turns on a shared file.
+- `turbofig js --max-wait <seconds>` (or `maxWaitMs` on `execute`) caps how
+  long a job waits in the daemon's queue (default 60 s). A job past it gets
+  `not_started` with reason `max_wait`: it never ran.
+
+### Changed
+
+- The daemon sends one `execute` at a time per file and queues the rest,
+  one job per agent in turn. A job's run budget now starts when it is sent,
+  so a job behind other jobs no longer runs out of time mid-run
+  (`started_unknown`), and agents no longer get `busy` and race to resend.
+  The default total wait of `turbofig js` is 96 s, under the 120 s an agent's
+  shell tool allows one command.
+- A UI reconnect keeps the queued jobs: they go to the new connection. An
+  upgrade drain answers queued jobs `not_started` with reason `draining`.
+- `TURBOFIG_MAX_INFLIGHT` now caps screenshots only (counting the running
+  `execute`).
 
 ## [0.2.2] - 2026-11-30
 
