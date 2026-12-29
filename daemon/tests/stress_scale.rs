@@ -8,6 +8,10 @@
 //! A job's run time comes from its code (`//d=<ms>`), so a scenario sets a
 //! realistic mix of short and long jobs.
 //!
+//! A mixed scenario sends screenshots and selection reads on the same file
+//! as the writes: the plugin runs every job in its one queue and stamps each
+//! deadline on arrival, so a read ahead of a write eats the write's budget.
+//!
 //! A third scenario blocks one file's main thread for good (the job starts
 //! and never ends, and `STATUS` goes unanswered): its queued callers must
 //! get `not_started` with reason `lane_stalled` soon after the running job
@@ -41,13 +45,25 @@ const RUN_BUDGET: Duration = Duration::from_millis(400);
 /// Most resends of one job before the client gives up on it.
 const MAX_ATTEMPTS: usize = 400;
 
-/// A fake plugin's job: request id, deadline, run time, reply token.
+/// A fake plugin's job: request id, deadline, run time, and the fields its
+/// `ok` reply carries (the token of a write, the png of a screenshot).
 struct FakeJob {
     id: u64,
     deadline: tokio::time::Instant,
     run: Duration,
-    token: String,
+    fields: Value,
+    /// A write: when its deadline wins, it keeps running and sends
+    /// `LATE_RESULT` when it ends, like the real plugin (a read never does).
+    late: bool,
 }
+
+/// A screenshot's run time in the fake plugin when it is downscaled
+/// (`maxDim`): about 2 s of the real 30 s budget, at this test's scale.
+const SHOT_SMALL: Duration = Duration::from_millis(30);
+/// A full-resolution screenshot: about 7 s of the real 30 s budget.
+const SHOT_FULL: Duration = Duration::from_millis(100);
+/// A selection read: under 1 s of the real 30 s budget.
+const SELECTION_READ: Duration = Duration::from_millis(10);
 
 /// The run time a job's code asks for (`//d=<ms>` on the first line).
 fn run_of(code: &str) -> Duration {
@@ -144,14 +160,36 @@ async fn connect_fake_plugin_with(
                 continue;
             }
             let _ = runner_out.send(json!({"type": "STARTED", "requestId": job.id}));
+            let began = tokio::time::Instant::now();
             let reply = tokio::select! {
-                _ = tokio::time::sleep(job.run) => json!({
-                    "type": "RESULT", "requestId": job.id, "ok": true, "result": job.token
-                }),
-                _ = tokio::time::sleep_until(job.deadline) => json!({
-                    "type": "RESULT", "requestId": job.id, "ok": false,
-                    "code": "started_unknown", "error": "job timed out"
-                }),
+                _ = tokio::time::sleep(job.run) => {
+                    let mut ok = json!({"type": "RESULT", "requestId": job.id, "ok": true});
+                    for (k, v) in job.fields.as_object().into_iter().flatten() {
+                        ok[k] = v.clone();
+                    }
+                    ok
+                }
+                _ = tokio::time::sleep_until(job.deadline) => {
+                    if job.late {
+                        // The job outlives its deadline and ends later.
+                        let rest = job.run.saturating_sub(began.elapsed());
+                        let out = runner_out.clone();
+                        let mut late = json!({
+                            "type": "LATE_RESULT", "requestId": job.id, "ok": true
+                        });
+                        for (k, v) in job.fields.as_object().into_iter().flatten() {
+                            late[k] = v.clone();
+                        }
+                        tokio::spawn(async move {
+                            tokio::time::sleep(rest).await;
+                            let _ = out.send(late);
+                        });
+                    }
+                    json!({
+                        "type": "RESULT", "requestId": job.id, "ok": false,
+                        "code": "started_unknown", "error": "job timed out"
+                    })
+                }
             };
             let _ = runner_out.send(reply);
         }
@@ -182,7 +220,43 @@ async fn connect_fake_plugin_with(
                         id,
                         deadline: tokio::time::Instant::now() + Duration::from_millis(ms),
                         run: run_of(code),
-                        token: token_of(code),
+                        fields: json!({"result": token_of(code)}),
+                        late: true,
+                    });
+                }
+                // Reads go in the same queue as writes, with a deadline
+                // stamped on arrival, like the real plugin (`code.ts`).
+                Some("SCREENSHOT") => {
+                    let ms = frame
+                        .get("timeoutMs")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(30_000);
+                    // `maxDim` is sent only when the caller did not ask for
+                    // full resolution.
+                    let run = if frame.get("maxDim").is_some() {
+                        SHOT_SMALL
+                    } else {
+                        SHOT_FULL
+                    };
+                    let _ = job_tx.send(FakeJob {
+                        id,
+                        deadline: tokio::time::Instant::now() + Duration::from_millis(ms),
+                        run,
+                        fields: json!({"png": "AAAA", "w": 10, "h": 10}),
+                        late: false,
+                    });
+                }
+                Some("GET_SELECTION") => {
+                    let ms = frame
+                        .get("timeoutMs")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(30_000);
+                    let _ = job_tx.send(FakeJob {
+                        id,
+                        deadline: tokio::time::Instant::now() + Duration::from_millis(ms),
+                        run: SELECTION_READ,
+                        fields: json!({"selection": []}),
+                        late: false,
                     });
                 }
                 _ => {}
@@ -501,4 +575,207 @@ async fn a_stalled_file_fails_its_queue_fast_and_never_delays_the_others() {
     );
     assert_eq!(tally.ok, healthy.len() * 3 * 8);
     assert!(tally.other.is_empty(), "{:?}", tally.other);
+}
+
+/// What the readers of the mixed scenario measured.
+#[derive(Default)]
+struct ReadTally {
+    ok: usize,
+    busy: usize,
+    not_started: usize,
+    started_unknown: usize,
+    other: Vec<Value>,
+    gave_up: usize,
+    job_ms: Vec<u64>,
+}
+
+/// Runs `shot_agents` screenshot agents (`shots` each; every `full_every`th is
+/// full resolution) and `sel_agents` selection agents (`sels` each) on `file`.
+/// A read is always safe to retry, so every non-ok reply is resent.
+async fn drive_reads(
+    state: &Arc<turbofig::AppState>,
+    file: &str,
+    shot_agents: usize,
+    shots: usize,
+    sel_agents: usize,
+    sels: usize,
+    full_every: usize,
+) -> ReadTally {
+    let tally = Arc::new(Mutex::new(ReadTally::default()));
+    let mut tasks = Vec::new();
+    for a in 0..(shot_agents + sel_agents) {
+        let state = state.clone();
+        let tally = tally.clone();
+        let file = file.to_owned();
+        let is_shot = a < shot_agents;
+        let jobs = if is_shot { shots } else { sels };
+        tasks.push(tokio::spawn(async move {
+            let client = format!("{file}-{}{a}", if is_shot { "shot" } else { "sel" });
+            let ctx = turbofig::CallCtx {
+                client: Some(client.as_str()),
+                ..Default::default()
+            };
+            for n in 0..jobs {
+                let first = Instant::now();
+                let mut attempts = 0;
+                loop {
+                    attempts += 1;
+                    if attempts > MAX_ATTEMPTS {
+                        tally.lock().unwrap().gave_up += 1;
+                        break;
+                    }
+                    let v = if is_shot {
+                        turbofig::run_screenshot(
+                            &state,
+                            &ctx,
+                            Some(&file),
+                            1.0,
+                            None,
+                            "inline",
+                            None,
+                            800,
+                            n % full_every == full_every - 1,
+                        )
+                        .await
+                    } else {
+                        turbofig::run_get_selection(&state, &ctx, Some(&file), None, None).await
+                    };
+                    if v["ok"] == json!(true) {
+                        tally.lock().unwrap().ok += 1;
+                        break;
+                    }
+                    match v.get("code").and_then(Value::as_str).unwrap_or("") {
+                        "busy" => {
+                            tally.lock().unwrap().busy += 1;
+                            let wait = v["retryAfterMs"].as_u64().unwrap_or(50);
+                            tokio::time::sleep(Duration::from_millis(wait)).await;
+                        }
+                        "not_started" => tally.lock().unwrap().not_started += 1,
+                        "started_unknown" => tally.lock().unwrap().started_unknown += 1,
+                        _ => {
+                            tally.lock().unwrap().other.push(v);
+                            break;
+                        }
+                    }
+                }
+                tally
+                    .lock()
+                    .unwrap()
+                    .job_ms
+                    .push(first.elapsed().as_millis() as u64);
+            }
+        }));
+    }
+    for t in tasks {
+        t.await.expect("reader task");
+    }
+    Arc::try_unwrap(tally)
+        .ok()
+        .expect("all readers done")
+        .into_inner()
+        .unwrap()
+}
+
+/// Screenshots and selection reads run beside writes on one file. The
+/// plugin runs them all in one queue, so this checks that no write loses its
+/// run budget behind reads (plan check, finding 1).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn one_file_with_writes_screenshots_and_selection_reads() {
+    // 3 writers, 2 screenshot agents (every third shot full size), 2
+    // selection agents.
+    run_mixed("mixed", 3, 14, 2, 10, 3, 2, 25).await;
+}
+
+/// The same file under a heavy read load: 4 screenshot agents (every second
+/// shot full size, about 7 s of a real 30 s budget) and 4 selection agents.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn one_file_with_writes_and_a_heavy_read_load() {
+    run_mixed("mixed-heavy", 3, 14, 4, 10, 2, 4, 25).await;
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_mixed(
+    name: &str,
+    writers: usize,
+    writes: usize,
+    shot_agents: usize,
+    shots: usize,
+    full_every: usize,
+    sel_agents: usize,
+    sels: usize,
+) {
+    let (port, state, mut log_rx) = start_stack(4).await;
+    let files = vec!["m1".to_owned()];
+    connect_fake_plugin(port, &state, &files[0]).await;
+
+    let reads = {
+        let state = state.clone();
+        let file = files[0].clone();
+        tokio::spawn(async move {
+            drive_reads(
+                &state,
+                &file,
+                shot_agents,
+                shots,
+                sel_agents,
+                sels,
+                full_every,
+            )
+            .await
+        })
+    };
+    let (mut tally, wall) = drive(&state, &files, writers, writes).await;
+    let mut reads = reads.await.expect("readers");
+
+    // Worst wait of a write: its longest queue time in the daemon and its
+    // longest time from first send to final reply (resends included).
+    let mut worst_write_queue = 0u64;
+    let mut worst_read_queue = 0u64;
+    let mut records = 0;
+    while let Ok(rec) = log_rx.try_recv() {
+        records += 1;
+        if rec.op == "execute" {
+            worst_write_queue = worst_write_queue.max(rec.queue_ms);
+        } else {
+            worst_read_queue = worst_read_queue.max(rec.queue_ms);
+        }
+    }
+    println!(
+        "SCALE {name} writes: ok={} busy={} started_unknown={} not_started={} worst_wait_ms={} \
+         worst_queue_ms={} | reads: ok={} busy={} started_unknown={} not_started={} \
+         worst_wait_ms={} worst_queue_ms={} | wall_ms={} log_records={records}",
+        tally.ok,
+        tally.busy,
+        tally.started_unknown,
+        tally.not_started,
+        pct(&mut tally.job_ms, 1.0),
+        worst_write_queue,
+        reads.ok,
+        reads.busy,
+        reads.started_unknown,
+        reads.not_started,
+        pct(&mut reads.job_ms, 1.0),
+        worst_read_queue,
+        wall.as_millis(),
+    );
+
+    // Invariants that must hold however the jobs are routed.
+    assert!(tally.other.is_empty(), "write replies: {:?}", tally.other);
+    assert!(reads.other.is_empty(), "read replies: {:?}", reads.other);
+    assert_eq!(tally.wrong_token, 0, "a write got another job's token");
+    assert_eq!(tally.gave_up + reads.gave_up, 0, "a job never succeeded");
+    assert_eq!(tally.ok + tally.started_unknown, writers * writes);
+    assert_eq!(
+        reads.ok,
+        shot_agents * shots + sel_agents * sels,
+        "every read must end ok (a read is safe to retry)"
+    );
+    assert_eq!(state.pending_len(), 0, "no pending request may leak");
+    assert!(
+        state
+            .list_connections()
+            .iter()
+            .any(|(_, fk, _)| fk == &files[0]),
+        "the file must stay connected"
+    );
 }
