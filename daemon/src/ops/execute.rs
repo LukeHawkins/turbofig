@@ -60,11 +60,31 @@ async fn call_with_stall_probe(
         r = &mut call => return r,
         (_, outcome) = &mut probe => {
             if matches!(outcome, CallOutcome::TimedOut(_)) {
-                cell.lock().mark_stalled();
+                if let Some(r) = stall_unless_answered(cell, &mut call) {
+                    return r;
+                }
             }
         }
     }
     call.await
+}
+
+/// Marks the lane stalled, then checks once whether the job's own reply
+/// arrived before the mark. A reply clears the stall under the lane lock
+/// (`AppState::resolve`) and hands the value over in the same step, so a reply
+/// that came first is ready now. It proves the main thread runs: the stall
+/// ends at once, or no later frame would clear it and every job would get
+/// `lane_stalled`. Returns that reply.
+fn stall_unless_answered<F>(cell: &crate::lane::LaneCell, call: &mut F) -> Option<F::Output>
+where
+    F: std::future::Future<Output = (u64, CallOutcome)> + Unpin,
+{
+    cell.lock().mark_stalled();
+    let answered = futures_util::FutureExt::now_or_never(call)?;
+    if matches!(answered.1, CallOutcome::Reply(_)) {
+        cell.lock().stalled = false;
+    }
+    Some(answered)
 }
 
 /// Shapes a plugin reply to an `execute` job (a `RESULT`, or the `LATE_RESULT`
@@ -377,6 +397,29 @@ mod tests {
         let rec = log_rx.try_recv().expect("a record");
         assert_eq!(rec.code, v["code"].as_str().unwrap());
         assert!(rec.run_ms >= 100, "run_ms {}", rec.run_ms);
+    }
+
+    #[tokio::test]
+    async fn a_reply_that_beat_the_stall_mark_ends_the_stall() {
+        let state = Arc::new(AppState::with_timeout(Duration::from_secs(5)));
+        let (conn, _rx) = plugin_on(&state, "fk1");
+        let cell = state.lane_of(conn).expect("lane");
+        // The job's reply is already in when the probe's timeout is handled.
+        let mut answered = std::pin::pin!(std::future::ready((
+            7u64,
+            CallOutcome::Reply(json!({"ok": true}))
+        )));
+        let got = stall_unless_answered(&cell, &mut answered);
+        assert!(matches!(got, Some((7, CallOutcome::Reply(_)))));
+        assert!(!cell.lock().stalled, "the reply proves the thread runs");
+        assert!(matches!(
+            crate::lane::enter_write(&cell, ""),
+            crate::lane::Enter::Ready(_)
+        ));
+        // No reply yet: the stall stands until a frame clears it.
+        let mut pending = std::pin::pin!(std::future::pending::<(u64, CallOutcome)>());
+        assert!(stall_unless_answered(&cell, &mut pending).is_none());
+        assert!(cell.lock().stalled);
     }
 
     #[tokio::test]

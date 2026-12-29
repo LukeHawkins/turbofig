@@ -70,6 +70,8 @@ Releases are listed below, newest first. Unreleased changes go under [Unreleased
   takes the rest of the 95 s total as its queue wait, and carries `client` and
   `timeoutMs` from the execute. `screenshot` and `get_selection` jobs now honor
   `maxWaitMs` on `POST /job` and the file bridge.
+- A file no longer stays `lane_stalled` after its job answered. A job reply
+  that arrives just before the stall probe is handled now ends the stall.
 
 ## [0.2.2] - 2026-11-30
 
