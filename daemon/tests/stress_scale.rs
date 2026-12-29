@@ -8,6 +8,11 @@
 //! A job's run time comes from its code (`//d=<ms>`), so a scenario sets a
 //! realistic mix of short and long jobs.
 //!
+//! A third scenario blocks one file's main thread for good (the job starts
+//! and never ends, and `STATUS` goes unanswered): its queued callers must
+//! get `not_started` with reason `lane_stalled` soon after the running job
+//! passes its run budget, and the other files must not notice.
+//!
 //! Each client sends its jobs one after another, like an agent: it waits
 //! `retryAfterMs` and resends on `busy`, resends on `not_started` (safe), and
 //! moves on after `started_unknown` (an agent must check first).
@@ -89,6 +94,17 @@ async fn start_stack(
 
 /// Connects a fake plugin for `file_key` that models the real plugin queue.
 async fn connect_fake_plugin(port: u16, state: &Arc<turbofig::AppState>, file_key: &str) {
+    connect_fake_plugin_with(port, state, file_key, false).await;
+}
+
+/// `connect_fake_plugin`; with `blocks`, the first job starts (STARTED) and
+/// then holds the main thread for good: no reply, no STATUS answer.
+async fn connect_fake_plugin_with(
+    port: u16,
+    state: &Arc<turbofig::AppState>,
+    file_key: &str,
+    blocks: bool,
+) {
     let ws = common::connect_plugin(port, state.token()).await;
     let (mut sink, mut stream) = ws.split();
     sink.send(Tt::Text(
@@ -111,8 +127,15 @@ async fn connect_fake_plugin(port: u16, state: &Arc<turbofig::AppState>, file_ke
     // The plugin's single FIFO queue.
     let (job_tx, mut job_rx) = mpsc::unbounded_channel::<FakeJob>();
     let runner_out = out_tx.clone();
+    let blocked = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let runner_blocked = blocked.clone();
     tokio::spawn(async move {
         while let Some(job) = job_rx.recv().await {
+            if blocks {
+                let _ = runner_out.send(json!({"type": "STARTED", "requestId": job.id}));
+                runner_blocked.store(true, std::sync::atomic::Ordering::SeqCst);
+                std::future::pending::<()>().await;
+            }
             if tokio::time::Instant::now() >= job.deadline {
                 let _ = runner_out.send(json!({
                     "type": "RESULT", "requestId": job.id, "ok": false,
@@ -142,6 +165,9 @@ async fn connect_fake_plugin(port: u16, state: &Arc<turbofig::AppState>, file_ke
             let Some(id) = frame.get("requestId").and_then(Value::as_u64) else {
                 continue;
             };
+            if blocked.load(std::sync::atomic::Ordering::SeqCst) {
+                continue;
+            }
             match frame.get("type").and_then(Value::as_str) {
                 Some("STATUS") => {
                     let _ = out_tx.send(json!({"type": "RESULT", "requestId": id, "ok": true}));
@@ -414,4 +440,65 @@ async fn twenty_files_with_four_agents_each() {
     assert_sound(&state, &tally, &files, 4, 12);
     // Files run in parallel: about 3 s of work per file; allow far more.
     assert!(wall < Duration::from_secs(60), "wall {wall:?}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_stalled_file_fails_its_queue_fast_and_never_delays_the_others() {
+    let (port, state, mut log_rx) = start_stack(4).await;
+    let healthy: Vec<String> = (0..4).map(|i| format!("h{i}")).collect();
+    for f in &healthy {
+        connect_fake_plugin(port, &state, f).await;
+    }
+    connect_fake_plugin_with(port, &state, "stuck", true).await;
+
+    // Three agents on the stuck file, one job each, sent a moment apart so
+    // the first one holds the slot.
+    let start = Instant::now();
+    let mut stuck = Vec::new();
+    for c in 0..3 {
+        let state = state.clone();
+        stuck.push(tokio::spawn(async move {
+            let client = format!("stuck-c{c}");
+            let ctx = turbofig::CallCtx {
+                client: Some(client.as_str()),
+                ..Default::default()
+            };
+            let v = turbofig::run_execute(&state, &ctx, Some("stuck"), "return 1;").await;
+            (v, start.elapsed())
+        }));
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let (mut tally, wall) = drive(&state, &healthy, 3, 8).await;
+
+    let mut codes = Vec::new();
+    for t in stuck {
+        let (v, at) = t.await.expect("stuck client");
+        let code = v["code"].as_str().unwrap_or("").to_owned();
+        let reason = v["reason"].as_str().unwrap_or("").to_owned();
+        if code == "not_started" {
+            assert_eq!(reason, "lane_stalled", "{v}");
+            // Run budget 400 ms + probe 500 ms; allow far more on a slow runner.
+            assert!(at < Duration::from_secs(10), "stall answer took {at:?}");
+        }
+        codes.push(code);
+    }
+    codes.sort();
+    assert_eq!(
+        codes,
+        vec!["not_started", "not_started", "started_unknown"],
+        "the running job ends started_unknown; the queue fails lane_stalled"
+    );
+    let connected = state
+        .list_connections()
+        .iter()
+        .any(|(_, fk, _)| fk == "stuck");
+    assert!(connected, "the stuck file stays connected");
+    report("stall", &mut tally, wall, &mut log_rx);
+    // The healthy files run as if the stuck one did not exist.
+    assert_eq!(
+        (tally.busy, tally.not_started, tally.started_unknown),
+        (0, 0, 0)
+    );
+    assert_eq!(tally.ok, healthy.len() * 3 * 8);
+    assert!(tally.other.is_empty(), "{:?}", tally.other);
 }

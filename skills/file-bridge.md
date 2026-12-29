@@ -60,7 +60,7 @@ Add `"fileKey":"<key>"` to target one of several open files. Omit it when one fi
 
 Errors: `{ "ok": false, "code": "...", "error": "..." }`. Act on `code`:
 
-- `not_started`: the plugin never began the job. Safe to retry. `reason` says why when the daemon's queue answered: `max_wait` (the job waited `maxWaitMs`), `draining` (the daemon restarts; resend shortly).
+- `not_started`: the plugin never began the job. Safe to retry. `reason` says why when the daemon's queue answered: `max_wait` (the job waited `maxWaitMs`), `lane_stalled` (the Figma main thread is blocked by an earlier job; wait about 10 s, then resend), `draining` (the daemon restarts; resend shortly).
 - `started_unknown`: the job may have run. Check the file first, then retry. Never duplicate a mutation.
 - `invalid_job`: the daemon could not parse the job JSON. Fix it and resend with a new id.
 - `plugin_disconnected`, `file_not_connected`: ask the user to open the plugin.

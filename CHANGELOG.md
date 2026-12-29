@@ -36,6 +36,10 @@ Releases are listed below, newest first. Unreleased changes go under [Unreleased
   upgrade drain answers queued jobs `not_started` with reason `draining`.
 - `TURBOFIG_MAX_INFLIGHT` now caps screenshots only (counting the running
   `execute`).
+- A file whose Figma main thread is blocked fails its queued jobs at once
+  with `not_started`, reason `lane_stalled`, instead of one by one. The daemon
+  sends a `STATUS` probe when a job passes its run budget; the running job is
+  never failed by it. `turbofig_status` shows `"stalled":true` for the file.
 
 ## [0.2.2] - 2026-11-30
 

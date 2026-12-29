@@ -114,6 +114,8 @@ pub(crate) struct QueueStats {
     /// True when a new job would get `busy` right now: the write queue is
     /// full, or the screenshot cap is reached.
     pub saturated: bool,
+    /// True while the file's plugin is stalled (`lane::Lane::stalled`).
+    pub stalled: bool,
 }
 
 /// An error returned by `try_admit_read` when a file's lane is already at
@@ -765,7 +767,9 @@ impl AppState {
                 let mut lane = new_lane.lock();
                 lane.add_conn(conn_id, conn.tx.clone());
                 lane.pending.extend(moved);
-                // A reconnect takes over write jobs that waited in the gap.
+                // A new window ends a stall, and a reconnect takes over
+                // write jobs that waited in the gap.
+                lane.stalled = false;
                 crate::lane::pump(&new_lane, &mut lane);
             }
             conn.file_key = file_key;
@@ -993,6 +997,9 @@ impl AppState {
                 if stats.saturated {
                     map.insert("saturated".to_owned(), Value::from(true));
                 }
+                if stats.stalled {
+                    map.insert("stalled".to_owned(), Value::from(true));
+                }
                 obj
             })
             .collect()
@@ -1009,6 +1016,7 @@ impl AppState {
                 oldest_pending_age_ms: None,
                 last_job_completed_ago_ms: None,
                 saturated: false,
+                stalled: false,
             };
         };
         let lane = cell.lock();
@@ -1016,6 +1024,7 @@ impl AppState {
         let oldest = lane.pending.values().map(|e| e.registered_at).min();
         let in_flight = lane.reads_out + usize::from(lane.write_busy);
         let queued = lane.queue.len();
+        let stalled = lane.stalled;
         let last_completed = lane.last_completed;
         drop(lane);
 
@@ -1027,6 +1036,7 @@ impl AppState {
             last_job_completed_ago_ms: last_completed
                 .map(|i| now.duration_since(i).as_millis() as u64),
             saturated: in_flight >= self.max_inflight || queued >= crate::lane::MAX_QUEUED_PER_FILE,
+            stalled,
         }
     }
 
@@ -1133,7 +1143,9 @@ impl AppState {
         let Some(cell) = self.lane_of(conn_id) else {
             return;
         };
-        let lane = cell.lock();
+        let mut lane = cell.lock();
+        // Any frame from the plugin proves its main thread runs again.
+        lane.stalled = false;
         if let Some(entry) = lane.pending.get(&id) {
             if entry.conn_id == conn_id {
                 entry.started.store(true, Ordering::SeqCst);
@@ -1155,6 +1167,9 @@ impl AppState {
             return;
         };
         let mut lane = cell.lock();
+        // Any frame from the plugin, a late reply too, proves its main
+        // thread runs again: the stall ends.
+        lane.stalled = false;
         if let std::collections::hash_map::Entry::Occupied(entry) = lane.pending.entry(id) {
             if entry.get().conn_id == conn_id {
                 let entry = entry.remove();

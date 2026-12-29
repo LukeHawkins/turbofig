@@ -78,6 +78,10 @@ pub(crate) fn refusal_json(r: crate::lane::Refusal) -> Value {
                 waited.as_secs()
             ),
         ),
+        Refusal::Stalled => (
+            "lane_stalled",
+            "Figma main thread blocked; did not run; safe to retry".to_owned(),
+        ),
         Refusal::Draining => (
             "draining",
             "daemon is restarting; did not run; safe to retry".to_owned(),
@@ -361,6 +365,10 @@ mod tests {
         assert_eq!(
             v["error"],
             json!("waited 60 s in the queue; did not run; safe to retry")
+        );
+        assert_eq!(
+            refusal_json(Refusal::Stalled)["reason"],
+            json!("lane_stalled")
         );
         assert_eq!(refusal_json(Refusal::Draining)["reason"], json!("draining"));
         assert_eq!(

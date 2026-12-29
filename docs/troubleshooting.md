@@ -7,6 +7,11 @@
   before the send), `runMs`, `code` and the byte counts. It holds no code and
   no file names. It rotates at 10 MiB to `jobs.log.1`. Set
   `TURBOFIG_JOB_LOG=0` to turn it off.
+- **Jobs get `not_started` with reason `lane_stalled`, and status shows
+  `"stalled":true`.** An earlier job holds the Figma main thread (a long
+  synchronous loop). The daemon sends nothing to that file until the plugin
+  answers again. Wait, then resend. If it stays stalled, close and reopen
+  the plugin in Figma: a new connection ends the stall.
 - **The plugin panel shows disconnected, or says it is waiting.** Run
   `turbofig start`. Run `turbofig status` first to check the daemon is
   actually down.

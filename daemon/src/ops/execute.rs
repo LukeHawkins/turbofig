@@ -22,6 +22,53 @@ use std::time::Duration;
 /// the race.
 const EXECUTE_GRACE: Duration = Duration::from_millis(1_000);
 
+/// How long the plugin has to answer the `STATUS` probe a write job gets
+/// once it runs past its run budget. Shorter than `EXECUTE_GRACE`, so the
+/// verdict lands before the daemon gives up on the job itself.
+pub(crate) const STALL_PROBE_WINDOW: Duration = Duration::from_millis(500);
+
+/// Sends `request` and waits `budget + EXECUTE_GRACE` for the reply. When
+/// the job is still out at `budget` (its expected time), the daemon sends a
+/// `STATUS` probe: the plugin answers it outside its job queue, so only a
+/// blocked main thread misses it. No answer within `STALL_PROBE_WINDOW`
+/// marks the lane stalled, which answers every waiter `lane_stalled` at
+/// once. The running job itself is never failed by the stall: it keeps
+/// waiting for its own reply or timeout. Old plugins answer `STATUS` too.
+async fn call_with_stall_probe(
+    state: &Arc<AppState>,
+    cell: &crate::lane::LaneCell,
+    conn_id: u64,
+    tx: &tokio::sync::mpsc::UnboundedSender<String>,
+    request: Value,
+    budget: Duration,
+) -> (u64, CallOutcome) {
+    let call = call_plugin(state, conn_id, tx, request, budget + EXECUTE_GRACE);
+    tokio::pin!(call);
+    tokio::select! {
+        biased;
+        r = &mut call => return r,
+        () = tokio::time::sleep(budget) => {}
+    }
+    let probe = call_plugin(
+        state,
+        conn_id,
+        tx,
+        json!({"type": "STATUS"}),
+        STALL_PROBE_WINDOW,
+    );
+    tokio::pin!(probe);
+    tokio::select! {
+        biased;
+        r = &mut call => return r,
+        (_, outcome) = &mut probe => {
+            if matches!(outcome, CallOutcome::TimedOut(_)) {
+                cell.lock().mark_stalled();
+            }
+        }
+    }
+    call.await
+}
+
 /// Send `code` to the target plugin and return the result as a JSON value.
 ///
 /// `ctx.timeout` sets this call's run budget (clamped to 1 s to 10 min); the
@@ -40,7 +87,7 @@ const EXECUTE_GRACE: Duration = Duration::from_millis(1_000);
 ///   frame ever arrived for this job, `"started_unknown"` when one did (see
 ///   `plugin_call::idempotency_error_json`).
 /// Queue answered without sending -> `code":"not_started"` with a `reason`
-///   (`max_wait`, `draining`), or `plugin_disconnected`
+///   (`max_wait`, `lane_stalled`, `draining`), or `plugin_disconnected`
 ///   when the file closed (see `plugin_call::refusal_json`).
 /// File queue full (a memory bound) -> `code":"busy"` with a `queueDepth`
 ///   and a `retryAfterMs` hint, without ever reaching the plugin.
@@ -102,9 +149,8 @@ pub async fn run_execute(
         "sessionId": session_id.unwrap_or(""),
         "timeoutMs": budget_ms(budget)
     });
-    let wait = budget + EXECUTE_GRACE;
     span.sent();
-    let (id, outcome) = call_plugin(state, conn_id, &tx, request, wait).await;
+    let (id, outcome) = call_with_stall_probe(state, &cell, conn_id, &tx, request, budget).await;
     span.set_id(id);
 
     let reply = match outcome {
@@ -503,5 +549,154 @@ mod tests {
         assert_eq!(v["code"], json!("not_started"));
         assert_eq!(v["reason"], json!("max_wait"));
         assert!(rx.try_recv().is_err(), "the job was never sent");
+    }
+
+    fn frame_type(frame: &str) -> String {
+        let v: Value = serde_json::from_str(frame).expect("frame json");
+        v["type"].as_str().unwrap_or("").to_owned()
+    }
+
+    /// A plugin whose first EXECUTE starts (STARTED) and never ends. With
+    /// `answer_status` it answers STATUS (a free main thread); without, it
+    /// answers nothing (a blocked main thread). Later EXECUTEs succeed.
+    /// Returns the ids of the STATUS frames it saw.
+    fn hanging_plugin(
+        state: &Arc<AppState>,
+        conn: u64,
+        mut rx: mpsc::UnboundedReceiver<String>,
+        answer_status: bool,
+    ) -> tokio::task::JoinHandle<Vec<u64>> {
+        let state = state.clone();
+        tokio::spawn(async move {
+            let mut first = true;
+            let mut statuses = Vec::new();
+            while let Some(frame) = rx.recv().await {
+                let id = request_id(&frame);
+                match frame_type(&frame).as_str() {
+                    "STATUS" => {
+                        statuses.push(id);
+                        if answer_status {
+                            state.resolve(id, conn, json!({"ok": true}));
+                        }
+                    }
+                    "EXECUTE" if first => {
+                        first = false;
+                        state.mark_started(id, conn);
+                    }
+                    "EXECUTE" => state.resolve(id, conn, json!({"ok": true, "result": "late"})),
+                    _ => {}
+                }
+                if frame.contains("\"code\":\"stop\"") {
+                    break;
+                }
+            }
+            statuses
+        })
+    }
+
+    fn spawn_exec(
+        state: &Arc<AppState>,
+        client: &'static str,
+        code: &'static str,
+    ) -> tokio::task::JoinHandle<Value> {
+        let state = state.clone();
+        tokio::spawn(async move {
+            let ctx = CallCtx {
+                client: Some(client),
+                ..Default::default()
+            };
+            run_execute(&state, &ctx, Some("fk1"), code).await
+        })
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_blocked_main_thread_fails_the_queue_lane_stalled_but_never_the_running_job() {
+        let state = Arc::new(AppState::with_timeout(Duration::from_millis(300)));
+        let (conn, mut rx) = plugin_on(&state, "fk1");
+        let running = spawn_exec(&state, "r", "1");
+        let first = rx.recv().await.expect("the first job is sent");
+        state.mark_started(request_id(&first), conn);
+        let a = spawn_exec(&state, "a", "2");
+        let b = spawn_exec(&state, "b", "3");
+        wait_for_queued(&state, conn, 2).await;
+
+        // The main thread is blocked: nothing answers, not even STATUS.
+        for q in [a, b] {
+            let v = q.await.unwrap();
+            assert_eq!(v["code"], json!("not_started"), "{v}");
+            assert_eq!(v["reason"], json!("lane_stalled"), "{v}");
+        }
+        let probe = rx.recv().await.expect("a STATUS probe was sent");
+        assert_eq!(frame_type(&probe), "STATUS");
+        assert!(state.named_connections_json()[0]["stalled"] == json!(true));
+
+        // A new job during the stall is refused at once and never sent.
+        let v = run_execute(&state, &CallCtx::default(), Some("fk1"), "4").await;
+        assert_eq!(v["reason"], json!("lane_stalled"));
+        assert!(rx.try_recv().is_err(), "nothing was sent during the stall");
+
+        // The running job is not failed by the stall: it ends on its own
+        // timeout, and it had started.
+        assert_eq!(running.await.unwrap()["code"], json!("started_unknown"));
+
+        // The main thread recovers: its late STATUS reply ends the stall.
+        state.resolve(request_id(&probe), conn, json!({"ok": true}));
+        assert!(state.named_connections_json()[0].get("stalled").is_none());
+        let next = spawn_exec(&state, "a", "5");
+        let frame = rx.recv().await.expect("sent after the stall ends");
+        state.resolve(request_id(&frame), conn, json!({"ok": true}));
+        assert_eq!(next.await.unwrap(), json!({"ok": true}));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_long_job_with_a_free_main_thread_never_stalls_the_queue() {
+        // The job awaits (an export, a font load): the main thread answers
+        // the probe, so the queued job waits its turn and then runs.
+        let state = Arc::new(AppState::with_timeout(Duration::from_millis(300)));
+        let (conn, rx) = plugin_on(&state, "fk1");
+        let plugin = hanging_plugin(&state, conn, rx, true);
+        let running = spawn_exec(&state, "r", "1");
+        wait_for_queued(&state, conn, 0).await;
+        let queued = spawn_exec(&state, "a", "2");
+        assert_eq!(running.await.unwrap()["code"], json!("started_unknown"));
+        assert_eq!(
+            queued.await.unwrap(),
+            json!({"ok": true, "result": "late"}),
+            "the queued job ran after the long one"
+        );
+        assert!(state.named_connections_json()[0].get("stalled").is_none());
+        let _ = spawn_exec(&state, "s", "stop").await;
+        let statuses = plugin.await.unwrap();
+        assert_eq!(statuses.len(), 1, "one probe, sent at the run budget");
+    }
+
+    #[tokio::test]
+    async fn a_job_that_ends_in_time_sends_no_probe() {
+        let state = Arc::new(AppState::with_timeout(Duration::from_millis(500)));
+        let (conn, mut rx) = plugin_on(&state, "fk1");
+        let call = spawn_exec(&state, "r", "1");
+        let frame = rx.recv().await.unwrap();
+        state.resolve(request_id(&frame), conn, json!({"ok": true}));
+        assert_eq!(call.await.unwrap(), json!({"ok": true}));
+        tokio::time::sleep(Duration::from_millis(600)).await;
+        assert!(
+            rx.try_recv().is_err(),
+            "no STATUS probe after an on-time job"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_new_window_ends_a_stall() {
+        let state = Arc::new(AppState::with_timeout(Duration::from_millis(300)));
+        let (conn1, rx1) = plugin_on(&state, "fk1");
+        let _plugin = hanging_plugin(&state, conn1, rx1, false);
+        let running = spawn_exec(&state, "r", "1");
+        assert_eq!(running.await.unwrap()["code"], json!("started_unknown"));
+        assert_eq!(state.named_connections_json()[0]["stalled"], json!(true));
+        let (conn2, mut rx2) = plugin_on(&state, "fk1");
+        let next = spawn_exec(&state, "a", "2");
+        let frame = rx2.recv().await.expect("the new window gets the job");
+        state.resolve(request_id(&frame), conn2, json!({"ok": true}));
+        assert_eq!(next.await.unwrap(), json!({"ok": true}));
     }
 }

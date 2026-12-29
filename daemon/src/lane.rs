@@ -46,6 +46,8 @@ pub(crate) struct PendingEntry {
 pub(crate) enum Refusal {
     /// The caller's queue deadline passed.
     MaxWait(Duration),
+    /// The file's plugin stopped answering (`not_started`, `lane_stalled`).
+    Stalled,
     /// The daemon began an upgrade drain (`not_started`, `draining`).
     Draining,
     /// The file closed and no window reconnected in time.
@@ -165,6 +167,11 @@ pub(crate) struct Lane {
     /// Bumped each time the last connection leaves, so a reconnect-grace
     /// timer from an earlier gap never closes the lane.
     pub orphan_epoch: u64,
+    /// Set when a write job ran past its run budget and the plugin did not
+    /// answer a `STATUS` probe (its main thread is blocked). While set, new
+    /// write jobs are refused at once and nothing is granted. Any frame
+    /// from the plugin, or a new connection, clears it.
+    pub stalled: bool,
     /// SCREENSHOT jobs admitted and not yet finished.
     pub reads_out: usize,
     /// When an admitted job last finished.
@@ -213,6 +220,13 @@ impl Lane {
         }
     }
 
+    /// Marks the lane stalled and answers every waiter `lane_stalled`. The
+    /// running job is not touched: a stall never fails a job that was sent.
+    pub fn mark_stalled(&mut self) {
+        self.stalled = true;
+        self.fail_waiters(Refusal::Stalled);
+    }
+
     /// Closes the lane: no new request or waiter, and every waiter is
     /// answered as disconnected.
     pub fn close(&mut self) {
@@ -247,7 +261,7 @@ impl LaneCell {
 /// locked. Does nothing while the slot is taken, the lane is closed, or no
 /// connection is live (a reconnect gap): the waiters keep their place.
 pub(crate) fn pump(cell: &Arc<LaneCell>, lane: &mut Lane) {
-    if lane.closed || lane.write_busy {
+    if lane.closed || lane.write_busy || lane.stalled {
         return;
     }
     let Some((conn_id, tx)) = lane.conns.last().cloned() else {
@@ -310,6 +324,9 @@ pub(crate) fn enter_write(cell: &Arc<LaneCell>, client: &str) -> Enter {
     let mut lane = cell.lock();
     if lane.closed {
         return Enter::Refused(Refusal::Disconnected);
+    }
+    if lane.stalled {
+        return Enter::Refused(Refusal::Stalled);
     }
     if !lane.write_busy && lane.queue.is_empty() {
         if let Some((conn_id, tx)) = lane.conns.last().cloned() {
@@ -655,5 +672,29 @@ mod tests {
         pump(&cell, &mut lane);
         drop(lane);
         assert_eq!(granted(&mut h).map(|a| a.conn_id), Some(2));
+    }
+
+    #[tokio::test]
+    async fn a_stall_fails_every_waiter_refuses_new_ones_and_keeps_the_running_slot() {
+        let (cell, _rx) = live_lane();
+        let running = ready(enter_write(&cell, ""));
+        let h1 = waiting(enter_write(&cell, "a"));
+        let h2 = waiting(enter_write(&cell, "b"));
+        cell.lock().mark_stalled();
+        for h in [h1, h2] {
+            assert_eq!(
+                h.wait(Duration::from_secs(5)).await.err(),
+                Some(Refusal::Stalled)
+            );
+        }
+        assert!(matches!(
+            enter_write(&cell, ""),
+            Enter::Refused(Refusal::Stalled)
+        ));
+        assert!(cell.lock().write_busy, "the running job keeps its slot");
+        drop(running);
+        assert!(!cell.lock().write_busy);
+        cell.lock().stalled = false;
+        assert!(matches!(enter_write(&cell, ""), Enter::Ready(_)));
     }
 }
