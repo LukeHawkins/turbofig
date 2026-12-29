@@ -70,7 +70,7 @@ pub async fn run_screenshot(
             return reply;
         }
     };
-    let _slot = admitted.ticket;
+    let slot = admitted.ticket;
     let (conn_id, tx) = (admitted.conn_id, admitted.tx);
     // The job body runs in a block so each early `return` is the reply the
     // span records.
@@ -88,6 +88,9 @@ pub async fn run_screenshot(
 
         span.sent();
         let (id, outcome) = call_plugin(state, conn_id, &tx, request, budget).await;
+        // The plugin is free now. Decode, resize and the file write need no
+        // slot, so the file's next job must not wait for them.
+        drop(slot);
         span.set_id(id);
 
         let reply = match outcome {
@@ -350,6 +353,60 @@ mod tests {
             .expect("write");
         let mode = std::fs::metadata(&p).expect("meta").permissions().mode() & 0o777;
         assert_eq!(mode, 0o600);
+    }
+
+    #[tokio::test]
+    async fn the_slot_is_free_while_the_screenshot_is_resized() {
+        use std::io::Cursor;
+        use std::time::Duration;
+        let state = Arc::new(AppState::with_timeout(Duration::from_secs(10)));
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+        let conn = state.add_connection(tx);
+        state.set_connection_info(conn, "fk1".to_owned(), "File 1".to_owned());
+        let cell = state.lane_of(conn).expect("lane");
+        // A large blank PNG: the resize to 100 px takes a while.
+        let mut png = Vec::new();
+        ::image::DynamicImage::ImageRgba8(::image::RgbaImage::new(3000, 3000))
+            .write_to(&mut Cursor::new(&mut png), ::image::ImageFormat::Png)
+            .expect("encode PNG");
+        let b64 = B64.encode(&png);
+        let call = {
+            let state = state.clone();
+            tokio::spawn(async move {
+                run_screenshot(
+                    &state,
+                    &CallCtx::default(),
+                    None,
+                    1.0,
+                    None,
+                    "inline",
+                    None,
+                    100,
+                    false,
+                )
+                .await
+            })
+        };
+        let frame = rx.recv().await.expect("frame");
+        let req: Value = serde_json::from_str(&frame).expect("frame json");
+        assert!(cell.lock().write_busy, "the slot is taken while it runs");
+        let id = req["requestId"].as_u64().expect("requestId");
+        state.resolve(
+            id,
+            conn,
+            json!({"ok": true, "png": b64, "w": 3000, "h": 3000}),
+        );
+        let mut freed_early = false;
+        while !call.is_finished() {
+            if !cell.lock().write_busy {
+                freed_early = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        let reply = call.await.expect("screenshot task");
+        assert_eq!(reply["ok"], json!(true), "{reply}");
+        assert!(freed_early, "the slot stayed held through the resize");
     }
 
     #[test]

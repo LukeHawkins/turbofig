@@ -72,6 +72,9 @@ Releases are listed below, newest first. Unreleased changes go under [Unreleased
   `maxWaitMs` on `POST /job` and the file bridge.
 - A file no longer stays `lane_stalled` after its job answered. A job reply
   that arrives just before the stall probe is handled now ends the stall.
+- A screenshot frees the file's plugin slot when the plugin replies, not after
+  the daemon has decoded, resized and saved the image. The next write no
+  longer waits for that work.
 
 ## [0.2.2] - 2026-11-30
 
