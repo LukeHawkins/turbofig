@@ -151,6 +151,21 @@ mod tests {
     }
 
     #[test]
+    fn a_screenshot_or_selection_job_may_carry_max_wait_ms() {
+        // `turbofig js --shot` and a hand-written job send it; the daemon
+        // must read it, not drop it.
+        for op in ["screenshot", "get_selection"] {
+            let job = Job::parse(&json!({"op": op, "maxWaitMs": 7000})).unwrap();
+            let got = match job {
+                Job::Screenshot(p) => p.max_wait_ms,
+                Job::GetSelection(p) => p.max_wait_ms,
+                _ => panic!("unexpected op"),
+            };
+            assert_eq!(got, Some(7_000), "{op}");
+        }
+    }
+
+    #[test]
     fn parses_client_and_max_wait_and_checks_the_client() {
         match Job::parse(
             &json!({"op": "execute", "code": "1", "client": "builder", "maxWaitMs": 5000}),

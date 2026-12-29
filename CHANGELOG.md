@@ -82,6 +82,9 @@ Releases are listed below, newest first. Unreleased changes go under [Unreleased
 - The late-result map no longer drops a job that still holds a file's write
   slot when 64 jobs are recorded. A finished job goes first. The map holds at
   most 256 entries.
+- The agent guide and `turbofig js --help` gave 60 s as the `--max-wait`
+  default. The default is 95 s minus the run budget (65 s with the default
+  budget).
 
 ## [0.2.2] - 2026-11-30
 

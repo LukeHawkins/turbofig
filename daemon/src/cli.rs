@@ -93,7 +93,8 @@ pub enum Command {
         )]
         timeout: Option<u64>,
         /// Longest this job waits for the file's write slot, in seconds (1
-        /// to 600). Default 60. A `maxWaitMs` in the job JSON wins.
+        /// to 600). Default: 95 minus the run budget, at least 5. A `maxWaitMs`
+        /// in the job JSON wins.
         #[arg(
             long = "max-wait",
             value_name = "SECONDS",

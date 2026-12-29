@@ -229,6 +229,9 @@ mod tests {
         }
         assert!(g.contains("--client ROLE"), "guide lacks --client");
         assert!(g.contains("--max-wait SEC"), "guide lacks --max-wait");
+        // The default is 95 s minus the run budget (65 s), not 60 s.
+        assert!(!g.contains("queue wait (60)"), "stale --max-wait default");
+        assert!(g.contains("queue wait (95 minus run budget)"), "{g}");
         assert!(
             g.contains("\"requestId\""),
             "guide lacks the late-result lookup"

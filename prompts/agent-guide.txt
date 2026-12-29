@@ -4,7 +4,7 @@ now: files>=1 → reply "Ready"; unknown → run a status job, ok → "Ready"; n
 run: {{TURBOFIG_BIN}} js{{BRIDGE_FLAG}} [--file KEY] [--shot] <<'EOF'
 <async js; figma, tf in scope; return ids not nodes>
 EOF
---file: if files>1 (ambiguous_target). --client ROLE: set it when agents share a file (fair turns). --timeout SEC: run budget (30, max 600). --max-wait SEC: queue wait (60). --shot[=N]: optional visual check, +screenshot of returned node, N px (800) (line 2 .path)
+--file: if files>1 (ambiguous_target). --client ROLE: set it when agents share a file (fair turns). --timeout SEC: run budget (30, max 600). --max-wait SEC: queue wait (95 minus run budget). --shot[=N]: optional visual check, +screenshot of returned node, N px (800) (line 2 .path)
 share: own file/page per agent group. batch many ops in one job. screenshot: small maxDim, fullRes only if needed
 other ops: stdin {"op":"status|get_selection|screenshot"}
 {{RULES}}
