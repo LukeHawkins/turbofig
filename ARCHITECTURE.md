@@ -67,7 +67,7 @@ The daemon is always-on. A launchd service starts it at login and `KeepAlive` re
 | `ws.rs` | `handle_socket`, the WS Origin and Host checks, the `CHALLENGE`/`AUTH` handshake (`challenge_handshake`, `MAX_PENDING_HANDSHAKES`), keepalive ping/pong, `serve_ws`; calls `AppState::mark_plugin_seen` on a successful auth |
 | `daemon_auth.rs` | HMAC-SHA256 proof of the pairing token for a nonce, with one label per step (`turbofig-http-daemon:`, `turbofig-ws-daemon:`, `turbofig-ws-plugin:`), nonce checks, `verify` |
 | `daemon_client.rs` | The shared client side: sends a nonce to `GET /health`, verifies the `X-Turbofig-Proof` before it sends the bearer token, capped body reads, the same-user older-daemon check (`lsof` uid, 2 s timeout, `127.0.0.1` only). Used by the CLI, the stdio proxy and the menu bar |
-| `listener.rs` | The accept loops for both ports: connection caps (HTTP 64, WS 32) and the idle timers (HTTP 30 s, WS 10 s before the upgrade) |
+| `listener.rs` | The accept loops for both ports: connection caps (HTTP 256, so about 100 calls can wait in the write queues at once; WS 32) and the idle timers (HTTP 30 s, WS 10 s before the upgrade) |
 | `secure_fs.rs` | Startup path checks (symlink, owner, token mode), `prepare_bridge_dirs`, `read_token_nofollow`, the launchd exit-code rule |
 | `bridge/mod.rs`, `bridge/job.rs` | The inbox scan loop; `job.rs`'s typed `Job` enum reuses the MCP param structs |
 | `embedded.rs` | `embedded_plugin()`, wrapping the `build.rs`-generated `include_str!`s |

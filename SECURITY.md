@@ -40,7 +40,7 @@ and what is a bug.
   signs a client nonce. The CLI, the stdio proxy (before every job) and the
   menu bar check the proof first. A foreign listener on the port makes them
   exit non-zero with a clear message, and they never send it the token.
-- **The daemon limits connections.** It holds at most 64 HTTP and 32 WS
+- **The daemon limits connections.** It holds at most 256 HTTP and 32 WS
   connections. It closes an idle connection (30 s HTTP, 10 s WS before the
   upgrade). At most 8 WS handshakes may be pending, each for 2 s at most; a new one closes the oldest.
   `/control` checks the token before it reads the body.

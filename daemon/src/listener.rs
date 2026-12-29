@@ -32,8 +32,11 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio::time::{Instant, Sleep};
 
-/// Most concurrent connections on the HTTP port.
-pub(crate) const HTTP_MAX_CONNECTIONS: usize = 64;
+/// Most concurrent connections on the HTTP port. A `POST /job` or MCP call
+/// stays open while its job waits in the file's write queue, so 20 files
+/// with 5 clients each hold about 100 at once; 256 leaves room for status
+/// polls and stdio proxies.
+pub(crate) const HTTP_MAX_CONNECTIONS: usize = 256;
 /// Most concurrent connections on the WebSocket port.
 pub(crate) const WS_MAX_CONNECTIONS: usize = 32;
 /// Idle limit on the HTTP port. It is above the 15 s SSE keep-alive of rmcp,
@@ -636,5 +639,10 @@ mod tests {
         });
         let mut s = TcpStream::connect(addr).await.expect("connect");
         assert!(closed_within(&mut s, WS_IDLE_TIMEOUT * 5).await);
+    }
+
+    #[test]
+    fn the_http_cap_holds_20_files_with_5_queued_callers_each() {
+        const { assert!(HTTP_MAX_CONNECTIONS >= 20 * 5 + 64) };
     }
 }

@@ -40,6 +40,9 @@ Releases are listed below, newest first. Unreleased changes go under [Unreleased
   with `not_started`, reason `lane_stalled`, instead of one by one. The daemon
   sends a `STATUS` probe when a job passes its run budget; the running job is
   never failed by it. `turbofig_status` shows `"stalled":true` for the file.
+- The HTTP port holds up to 256 connections (was 64): calls that wait in the
+  write queue keep their connection open, and 20 files with 5 agents each
+  need about 100.
 
 ## [0.2.2] - 2026-11-30
 
