@@ -607,12 +607,24 @@ impl AppState {
             // A write job that had started and loses its connection may
             // still run in the plugin (the plugin's main thread outlives a
             // UI reconnect): hold the write slot and expect its late result,
-            // as for a timeout.
+            // as for a timeout. When the lane stays open for a reconnect, a
+            // write that was sent but has no `STARTED` yet counts too: the
+            // plugin may hold it already, so a retry could run it twice.
+            // Its caller then sees `started_unknown`, not `not_started`.
+            let stays_open = !cell.key.is_empty()
+                && tokio::runtime::Handle::try_current().is_ok()
+                && (!lane.queue.is_empty() || lane.hold.is_some() || lane.conns.len() > 1);
             let lost: Vec<(u64, Duration)> = lane
                 .pending
                 .iter()
-                .filter(|(_, e)| e.conn_id == conn_id && e.started.load(Ordering::SeqCst))
-                .filter_map(|(id, e)| e.hold_max.map(|max| (*id, max)))
+                .filter(|(_, e)| e.conn_id == conn_id)
+                .filter(|(_, e)| stays_open || e.started.load(Ordering::SeqCst))
+                .filter_map(|(id, e)| {
+                    e.hold_max.map(|max| {
+                        e.started.store(true, Ordering::SeqCst);
+                        (*id, max)
+                    })
+                })
                 .collect();
             for (id, max) in lost {
                 self.note_unknown(cell, &mut lane, id, max);
@@ -2080,6 +2092,34 @@ mod tests {
             state.late.lookup(id),
             crate::late::Lookup::Done(json!({"ok": true, "result": 5}))
         );
+    }
+
+    #[tokio::test]
+    async fn a_reconnect_with_a_sent_write_and_a_kept_lane_is_started_unknown() {
+        // A queued waiter keeps the lane open for the reconnect grace. The
+        // sent write has no STARTED yet, but the plugin may hold it.
+        let (state, conn, cell, _rx) = keyed("fk");
+        let (id, wait, started) = state
+            .register_pending_kind(conn, Some(Duration::from_secs(30)))
+            .expect("live");
+        let _waiter = {
+            let mut lane = cell.lock();
+            lane.write_busy = true;
+            drop(lane);
+            crate::lane::enter_write(&cell, "other")
+        };
+        assert!(
+            !cell.lock().queue.is_empty(),
+            "a job waits behind the write"
+        );
+        state.remove_connection(conn);
+        assert!(wait.await.is_err(), "the caller sees a disconnect");
+        assert!(
+            started.load(Ordering::SeqCst),
+            "the caller must not read it as not_started"
+        );
+        assert_eq!(cell.lock().hold, Some(crate::lane::Hold { id }));
+        assert_eq!(state.late.lookup(id), crate::late::Lookup::Running);
     }
 
     #[tokio::test]

@@ -75,6 +75,10 @@ Releases are listed below, newest first. Unreleased changes go under [Unreleased
 - A screenshot frees the file's plugin slot when the plugin replies, not after
   the daemon has decoded, resized and saved the image. The next write no
   longer waits for that work.
+- A UI reconnect while the file's lane stays open no longer answers a write
+  that was sent but had no `STARTED` yet with `not_started` (safe to retry).
+  The plugin may already hold it, so the reply is `started_unknown` with a
+  `requestId`, and the file's write slot is held until its late result.
 
 ## [0.2.2] - 2026-11-30
 

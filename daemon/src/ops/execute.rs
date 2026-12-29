@@ -512,9 +512,15 @@ mod tests {
         };
         wait_for_queued(&state, conn1, 1).await;
         state.remove_connection(conn1);
-        // The running job's caller learns of the close; it never started.
-        assert_eq!(running.await.unwrap()["code"], json!("not_started"));
+        // The running job's caller learns of the close. It was sent, and the
+        // lane stays open for the reconnect: the plugin may hold the job, so
+        // the reply is `started_unknown`, never "safe to retry".
+        let lost = running.await.unwrap();
+        assert_eq!(lost["code"], json!("started_unknown"));
+        let lost_id = lost["requestId"].as_u64().expect("requestId");
         let (conn2, mut rx2) = plugin_on(&state, "fk1");
+        // The write slot is held until the lost job's late result.
+        state.late_result(lost_id, conn2, &json!({"ok": true, "result": 1}));
         let frame = rx2
             .recv()
             .await
