@@ -14,7 +14,7 @@
 - **Agents on one file take turns; nobody needs to back off.** The daemon
   sends one `execute` at a time per file and queues the rest, one job per
   client in turn (`turbofig js --client <role>`). A job's run budget starts
-  when it is sent. A queued job that waits past `maxWaitMs` (default 60 s)
+  when it is sent. A queued job that waits past `maxWaitMs` (default 95 s minus the run budget, at least 5 s)
   gets `not_started` with reason `max_wait`: it never ran, so resend it.
   For speed, give each agent its own file or page: one file runs one job
   at a time.

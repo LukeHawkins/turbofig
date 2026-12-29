@@ -107,7 +107,9 @@ pub(crate) struct ExecuteParams {
     #[schemars(description = "run budget ms, 1000-600000; default 30000")]
     pub(crate) timeout_ms: Option<u64>,
     #[serde(rename = "maxWaitMs", default, skip_serializing_if = "Option::is_none")]
-    #[schemars(description = "max queue wait ms, 1000-600000; default 60000")]
+    #[schemars(
+        description = "max queue wait ms, 1000-600000; default 95000 minus timeoutMs, min 5000"
+    )]
     pub(crate) max_wait_ms: Option<u64>,
     /// Bridge and `POST /job` only: the caller's role, for fair queueing and
     /// the job log. MCP callers are named by their session.

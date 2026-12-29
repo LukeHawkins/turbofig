@@ -99,7 +99,7 @@ pub(crate) fn execute_reply(reply: &Value) -> (Value, usize) {
 /// The daemon sends one EXECUTE at a time per file (DECISIONS #56). On a
 /// free file the job goes out at once, with no wait and no channel. Else it
 /// waits in the file's fair queue (`lane.rs`, keyed by `ctx.client`) for at
-/// most `ctx.max_wait()`. The run budget starts when the job is sent, so a
+/// most `ctx.max_wait(budget)`. The run budget starts when the job is sent, so a
 /// job that waited keeps its full budget.
 ///
 /// No plugin connected -> `{"ok":false,"code":"plugin_disconnected","error":"no plugin connected"}`.
@@ -141,9 +141,10 @@ pub async fn run_execute(
         entered,
         code.len() as u64,
     );
+    let budget = ctx.run_budget(state.request_timeout);
     let admitted = match enter_write(&cell, ctx.client_key()) {
         Enter::Ready(a) => a,
-        Enter::Wait(handle) => match handle.wait(ctx.max_wait()).await {
+        Enter::Wait(handle) => match handle.wait(ctx.max_wait(budget)).await {
             Ok(a) => a,
             Err(r) => {
                 let reply = refusal_json(r);
@@ -166,7 +167,6 @@ pub async fn run_execute(
     let _slot = admitted.ticket;
     let (conn_id, tx) = (admitted.conn_id, admitted.tx);
 
-    let budget = ctx.run_budget(state.request_timeout);
     let request = json!({
         "type": "EXECUTE",
         "code": code,
@@ -562,6 +562,64 @@ mod tests {
         assert_eq!(v["code"], json!("not_started"));
         assert_eq!(v["reason"], json!("max_wait"));
         assert!(rx.try_recv().is_err(), "the job was never sent");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_default_queue_wait_is_95_s_minus_the_run_budget_with_a_5_s_floor() {
+        // A 30 s budget waits 65 s; a 90 s budget waits the 5 s floor, so
+        // wait plus run stays near the 120 s an agent's shell allows.
+        for (run_s, want_s) in [(30u64, 65u64), (60, 35), (90, 5)] {
+            let state = Arc::new(AppState::with_timeout(Duration::from_secs(5)));
+            let (_conn, mut rx) = plugin_on(&state, "fk1");
+            let ctx = CallCtx {
+                timeout: Some(Duration::from_secs(run_s)),
+                ..Default::default()
+            };
+            // The running job has a long budget, so no stall probe fires.
+            let long = CallCtx {
+                timeout: Some(Duration::from_secs(600)),
+                ..Default::default()
+            };
+            let _running = {
+                let state = state.clone();
+                tokio::spawn(async move { run_execute(&state, &long, None, "1").await })
+            };
+            rx.recv().await.expect("first job sent");
+            let t0 = tokio::time::Instant::now();
+            let v = run_execute(&state, &ctx, Some("fk1"), "2").await;
+            let waited = t0.elapsed();
+            assert_eq!(v["reason"], json!("max_wait"), "run budget {run_s} s");
+            assert!(
+                waited >= Duration::from_secs(want_s)
+                    && waited < Duration::from_secs(want_s) + Duration::from_millis(500),
+                "run budget {run_s} s waited {waited:?}, want {want_s} s"
+            );
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_explicit_max_wait_keeps_its_value_with_a_long_run_budget() {
+        let state = Arc::new(AppState::with_timeout(Duration::from_secs(5)));
+        let (_conn, mut rx) = plugin_on(&state, "fk1");
+        let ctx = CallCtx {
+            timeout: Some(Duration::from_secs(90)),
+            max_wait: Some(Duration::from_secs(20)),
+            ..Default::default()
+        };
+        let long = CallCtx {
+            timeout: Some(Duration::from_secs(600)),
+            ..Default::default()
+        };
+        let _running = {
+            let state = state.clone();
+            tokio::spawn(async move { run_execute(&state, &long, None, "1").await })
+        };
+        rx.recv().await.expect("first job sent");
+        let t0 = tokio::time::Instant::now();
+        let v = run_execute(&state, &ctx, Some("fk1"), "2").await;
+        assert_eq!(v["reason"], json!("max_wait"));
+        let waited = t0.elapsed();
+        assert!(waited >= Duration::from_secs(20) && waited < Duration::from_millis(20_500));
     }
 
     fn frame_type(frame: &str) -> String {

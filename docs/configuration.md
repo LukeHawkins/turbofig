@@ -9,7 +9,7 @@ an absent, unparsable, or zero value.
 | `TURBOFIG_WS_PORT` | `18847` | Plugin WebSocket port |
 | `TURBOFIG_REQUEST_TIMEOUT_MS` | `30000` | Wait for a plugin reply before returning a timeout result. Clamped to `600000`. One `execute` or `screenshot` call can set its own run budget with `timeoutMs` or `turbofig js --timeout <seconds>` |
 | `TURBOFIG_BRIDGE_DIR` | `~/.turbofig` | File bridge home: the pairing token, the plugin files, and the inbox/outbox |
-| `TURBOFIG_MAX_INFLIGHT` | `4` | Screenshots out at once per file, counting the running `execute` (clamped 1 to 32). One more gets `busy`. `execute` jobs ignore it: they wait in the daemon for the file's one write slot, up to `maxWaitMs` (default 60 s) |
+| `TURBOFIG_MAX_INFLIGHT` | `4` | Screenshots out at once per file, counting the running `execute` (clamped 1 to 32). One more gets `busy`. `execute` jobs ignore it: they wait in the daemon for the file's one write slot, up to `maxWaitMs` (default 95 s minus the run budget, at least 5 s) |
 | `TURBOFIG_JOB_LOG` | on | Set to `0` to turn off the per-job log `jobs.log` in the bridge home |
 
 **Startup refusals.** The daemon refuses to start when `TURBOFIG_BRIDGE_DIR`

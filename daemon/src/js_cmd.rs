@@ -104,21 +104,43 @@ pub fn build_job_with(stdin: &str, flags: &JobFlags) -> Value {
     job
 }
 
-/// How long a job may wait in the daemon's write queue before it is sent:
-/// its clamped `maxWaitMs`, else the daemon default. Zero for every op but
-/// `execute`, which never queues.
-fn job_queue_wait(job: &Value) -> Duration {
-    if job.get("op").and_then(Value::as_str) != Some("execute") {
-        return Duration::ZERO;
+/// How long a job may wait in the daemon's write queue before it is sent.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum QueueWait {
+    /// The job never queues: every op but `execute`.
+    None,
+    /// The job's own clamped `maxWaitMs`.
+    Explicit(Duration),
+    /// No `maxWaitMs`: the daemon's default for the job's run budget
+    /// (`ops::default_max_wait`), so wait plus run stays under the agent's
+    /// shell limit.
+    Default,
+}
+
+impl QueueWait {
+    /// The queue wait for a job with run budget `run`.
+    fn for_run(self, run: Duration) -> Duration {
+        match self {
+            QueueWait::None => Duration::ZERO,
+            QueueWait::Explicit(d) => d,
+            QueueWait::Default => crate::ops::default_max_wait(run),
+        }
     }
-    let ms = job
-        .get("maxWaitMs")
-        .and_then(Value::as_u64)
-        .unwrap_or(crate::ops::DEFAULT_MAX_WAIT_MS);
-    Duration::from_millis(ms.clamp(
-        crate::ops::MIN_CALL_TIMEOUT_MS,
-        crate::ops::MAX_CALL_TIMEOUT_MS,
-    ))
+}
+
+/// The queue wait a job carries: its clamped `maxWaitMs`, else the daemon
+/// default. None for every op but `execute`, which never queues.
+fn job_queue_wait(job: &Value) -> QueueWait {
+    if job.get("op").and_then(Value::as_str) != Some("execute") {
+        return QueueWait::None;
+    }
+    match job.get("maxWaitMs").and_then(Value::as_u64) {
+        Some(ms) => QueueWait::Explicit(Duration::from_millis(ms.clamp(
+            crate::ops::MIN_CALL_TIMEOUT_MS,
+            crate::ops::MAX_CALL_TIMEOUT_MS,
+        ))),
+        None => QueueWait::Default,
+    }
 }
 
 /// The per-call run budget a job carries, clamped like the daemon clamps it.
@@ -1093,24 +1115,26 @@ fn stdin_wait() -> Duration {
 /// `job_queue_wait`) plus its run budget. The run budget is the job's own
 /// when it has one, else the timeout the daemon recorded in its lock file
 /// (`lock_timeout`), else this process's environment for a legacy daemon.
-/// The daemon's grace and the margin come on top, so the daemon's own
-/// answer (a result, `not_started` with reason `max_wait`, or a timeout)
-/// always arrives first. With the defaults (60 s queue, 30 s run) the wait
-/// is 96 s: under the 120 s an agent's shell tool allows one command.
+/// The default queue wait is 95 s minus that run budget (at least 5 s). The
+/// daemon's grace and the margin come on top, so the daemon's own answer (a
+/// result, `not_started` with reason `max_wait`, or a timeout) always arrives
+/// first. With the defaults (65 s queue, 30 s run) the wait is 101 s, under
+/// the 120 s an agent's shell tool allows one command.
 fn result_wait(
     mode: Mode,
     lock_timeout: Option<Duration>,
     call_timeout: Option<Duration>,
-    queue_wait: Duration,
+    queue_wait: QueueWait,
 ) -> Duration {
-    let extra = DAEMON_GRACE + WAIT_MARGIN + queue_wait;
-    match (mode, call_timeout) {
-        (_, Some(t)) => t + extra,
-        (Mode::Locked | Mode::Unlocked(_), None) => {
-            lock_timeout.map(|t| t + extra).unwrap_or(FALLBACK_WAIT)
-        }
-        (Mode::Legacy, None) => crate::config::request_timeout_from_env() + extra,
-    }
+    let run = match (mode, call_timeout) {
+        (_, Some(t)) => t,
+        (Mode::Locked | Mode::Unlocked(_), None) => match lock_timeout {
+            Some(t) => t,
+            None => return FALLBACK_WAIT,
+        },
+        (Mode::Legacy, None) => crate::config::request_timeout_from_env(),
+    };
+    run + DAEMON_GRACE + WAIT_MARGIN + queue_wait.for_run(run)
 }
 
 /// Sends one job text to the daemon that serves `dir` (`mode` says how to
@@ -1124,7 +1148,7 @@ fn serve(
     shot: bool,
     shot_dim: Option<u32>,
     call_timeout: Option<Duration>,
-    queue_wait: Duration,
+    queue_wait: QueueWait,
 ) -> (Vec<u8>, i32) {
     // The wait follows the per-call run budget when the job has one, else the
     // timeout the daemon recorded, not this process's environment (an
@@ -1336,7 +1360,7 @@ fn run_guide(dir_arg: Option<&str>) -> i32 {
         false,
         None,
         None,
-        Duration::ZERO,
+        QueueWait::None,
     );
     let listed = parse_files(&out);
     let dir_text = dir.display().to_string();
@@ -1460,7 +1484,7 @@ mod tests {
     fn the_wait_follows_the_per_call_budget_plus_grace_and_margin() {
         let lock = Some(Duration::from_secs(30));
         let extra = Duration::from_secs(6);
-        let z = Duration::ZERO;
+        let z = QueueWait::None;
         assert_eq!(
             result_wait(Mode::Locked, lock, None, z),
             Duration::from_secs(30) + extra
@@ -1477,26 +1501,65 @@ mod tests {
     }
 
     #[test]
-    fn the_default_wait_covers_the_queue_and_stays_under_100_s() {
-        // Audit must-change 1: an agent's shell tool kills a command at
-        // 120 s, so the default total wait must stay under about 100 s.
+    fn the_default_wait_covers_the_queue_and_keeps_wait_plus_run_under_95_s() {
+        // Audit must-change 1 and plan-check finding 2: an agent's shell
+        // tool kills a command at 120 s. Queue wait + run budget stays under
+        // 95 s, so the total (with the 1 s grace and the 5 s margin) stays
+        // near 101 s for any run budget up to 90 s.
+        let lock = Some(Duration::from_secs(30));
         let job = build_job("return 1", None, None);
+        let wait = result_wait(Mode::Locked, lock, job_timeout(&job), job_queue_wait(&job));
+        assert_eq!(wait, Duration::from_secs(101));
+        assert!(wait < Duration::from_secs(120));
+        for run in [1u64, 10, 30, 60, 90] {
+            let job = build_job("return 1", None, Some(run * 1000));
+            let wait = result_wait(Mode::Locked, lock, job_timeout(&job), job_queue_wait(&job));
+            assert!(
+                wait <= Duration::from_secs(101),
+                "--timeout {run} waits {wait:?}"
+            );
+        }
+        // `--timeout 60`: 35 s queue + 60 s run + 6 s = 101 s, not 126 s.
+        let job = build_job("return 1", None, Some(60_000));
+        assert_eq!(
+            result_wait(Mode::Locked, lock, job_timeout(&job), job_queue_wait(&job)),
+            Duration::from_secs(101)
+        );
+        // The floor: a 100 s budget still queues 5 s.
+        let job = build_job("return 1", None, Some(100_000));
+        assert_eq!(
+            result_wait(Mode::Locked, lock, job_timeout(&job), job_queue_wait(&job)),
+            Duration::from_secs(111)
+        );
+    }
+
+    #[test]
+    fn an_explicit_max_wait_keeps_its_value_and_other_ops_never_queue() {
+        let job = json!({"op": "execute", "code": "1", "maxWaitMs": 5000});
+        assert_eq!(
+            job_queue_wait(&job),
+            QueueWait::Explicit(Duration::from_secs(5))
+        );
+        assert_eq!(
+            job_queue_wait(&json!({"op": "execute", "maxWaitMs": 1})),
+            QueueWait::Explicit(Duration::from_secs(1))
+        );
+        assert_eq!(
+            job_queue_wait(&json!({"op": "screenshot"})),
+            QueueWait::None
+        );
+        assert_eq!(
+            job_queue_wait(&json!({"op": "execute"})),
+            QueueWait::Default
+        );
+        // An explicit wait is added to the run budget as given.
         let wait = result_wait(
             Mode::Locked,
             Some(Duration::from_secs(30)),
-            job_timeout(&job),
-            job_queue_wait(&job),
+            None,
+            QueueWait::Explicit(Duration::from_secs(120)),
         );
-        assert_eq!(wait, Duration::from_secs(96));
-        assert!(wait < Duration::from_secs(100));
-        // A job's own maxWaitMs sets the queue part; other ops never queue.
-        let job = json!({"op": "execute", "code": "1", "maxWaitMs": 5000});
-        assert_eq!(job_queue_wait(&job), Duration::from_secs(5));
-        assert_eq!(job_queue_wait(&json!({"op": "screenshot"})), Duration::ZERO);
-        assert_eq!(
-            job_queue_wait(&json!({"op": "execute", "maxWaitMs": 1})),
-            Duration::from_secs(1)
-        );
+        assert_eq!(wait, Duration::from_secs(30 + 120 + 6));
     }
 
     #[test]

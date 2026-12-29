@@ -29,15 +29,29 @@ pub struct CallCtx<'a> {
     /// `MIN_CALL_TIMEOUT_MS..=MAX_CALL_TIMEOUT_MS` when it is used.
     pub timeout: Option<Duration>,
     /// Longest a write job may wait in the daemon for its file's write slot.
-    /// `None` means `DEFAULT_MAX_WAIT_MS`. A value is clamped to
-    /// `MIN_CALL_TIMEOUT_MS..=MAX_CALL_TIMEOUT_MS` when it is used.
+    /// `None` means `default_max_wait` for the job's run budget. A value is
+    /// clamped to `MIN_CALL_TIMEOUT_MS..=MAX_CALL_TIMEOUT_MS` when it is used.
     pub max_wait: Option<Duration>,
 }
 
-/// Default queue wait of a write job (ms). With the default run budget
-/// (30 s) and grace (1 s) a caller has its answer within about 91 s, under
-/// the 120 s an agent's shell tool allows one command.
-pub const DEFAULT_MAX_WAIT_MS: u64 = 60_000;
+/// The queue wait and the run budget of a default call share this total
+/// (ms): wait + run stays under 95 s. With the grace (1 s) and the margin of
+/// `turbofig js` (5 s) a caller has its answer within about 101 s, under the
+/// 120 s an agent's shell tool allows one command. A job that outlives its
+/// shell is killed there, runs later and gets retried (a duplicate).
+pub const DEFAULT_WAIT_PLUS_RUN_MS: u64 = 95_000;
+
+/// Shortest default queue wait (ms), however long the run budget is.
+pub const MIN_DEFAULT_MAX_WAIT_MS: u64 = 5_000;
+
+/// The queue wait of a write job that has no `maxWaitMs`: the 95 s total
+/// minus its run budget `run`, and at least 5 s. With the default 30 s run
+/// budget it is 65 s. A caller that sets `maxWaitMs` keeps its own value.
+pub fn default_max_wait(run: Duration) -> Duration {
+    Duration::from_millis(DEFAULT_WAIT_PLUS_RUN_MS)
+        .saturating_sub(run)
+        .max(Duration::from_millis(MIN_DEFAULT_MAX_WAIT_MS))
+}
 
 /// Smallest per-call run budget (ms).
 pub const MIN_CALL_TIMEOUT_MS: u64 = 1_000;
@@ -57,14 +71,14 @@ impl CallCtx<'_> {
     }
 
     /// The queue wait for this call: the clamped per-call value, else
-    /// `DEFAULT_MAX_WAIT_MS`.
-    pub fn max_wait(&self) -> Duration {
+    /// `default_max_wait(run)` for the call's run budget `run`.
+    pub fn max_wait(&self, run: Duration) -> Duration {
         match self.max_wait {
             Some(t) => t.clamp(
                 Duration::from_millis(MIN_CALL_TIMEOUT_MS),
                 Duration::from_millis(MAX_CALL_TIMEOUT_MS),
             ),
-            None => Duration::from_millis(DEFAULT_MAX_WAIT_MS),
+            None => default_max_wait(run),
         }
     }
 
@@ -109,9 +123,36 @@ mod tests {
             max_wait: Some(Duration::from_millis(ms)),
             ..Default::default()
         };
-        assert_eq!(CallCtx::default().max_wait(), Duration::from_secs(60));
-        assert_eq!(with(10).max_wait(), Duration::from_secs(1));
-        assert_eq!(with(5_000).max_wait(), Duration::from_secs(5));
-        assert_eq!(with(u64::MAX).max_wait(), Duration::from_secs(600));
+        let run = Duration::from_secs(30);
+        assert_eq!(CallCtx::default().max_wait(run), Duration::from_secs(65));
+        assert_eq!(with(10).max_wait(run), Duration::from_secs(1));
+        assert_eq!(with(5_000).max_wait(run), Duration::from_secs(5));
+        assert_eq!(with(u64::MAX).max_wait(run), Duration::from_secs(600));
+    }
+
+    #[test]
+    fn the_default_wait_plus_run_stays_under_95_s_with_a_5_s_floor() {
+        let s = Duration::from_secs;
+        assert_eq!(default_max_wait(s(30)), s(65));
+        assert_eq!(default_max_wait(s(60)), s(35));
+        assert_eq!(default_max_wait(s(90)), s(5));
+        assert_eq!(default_max_wait(s(95)), s(5), "the floor");
+        assert_eq!(default_max_wait(s(600)), s(5), "no underflow");
+        assert_eq!(default_max_wait(s(1)), s(94));
+        for run in 1..=90 {
+            assert!(s(run) + default_max_wait(s(run)) <= s(95));
+        }
+    }
+
+    #[test]
+    fn an_explicit_wait_keeps_its_value_whatever_the_run_budget() {
+        let ctx = CallCtx {
+            max_wait: Some(Duration::from_secs(120)),
+            ..Default::default()
+        };
+        assert_eq!(
+            ctx.max_wait(Duration::from_secs(60)),
+            Duration::from_secs(120)
+        );
     }
 }

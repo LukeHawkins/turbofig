@@ -21,7 +21,8 @@ Releases are listed below, newest first. Unreleased changes go under [Unreleased
 - `turbofig js --client <role>` (or `TURBOFIG_CLIENT`, or a `client` field in
   a bridge job) names an agent for fair turns on a shared file.
 - `turbofig js --max-wait <seconds>` (or `maxWaitMs` on `execute`) caps how
-  long a job waits in the daemon's queue (default 60 s). A job past it gets
+  long a job waits in the daemon's queue (default: 95 s minus the job's run
+  budget, at least 5 s). A job past it gets
   `not_started` with reason `max_wait`: it never ran.
 
 - Late results. When a write job ends `started_unknown`, the reply now carries
@@ -39,8 +40,9 @@ Releases are listed below, newest first. Unreleased changes go under [Unreleased
   one job per agent in turn. A job's run budget now starts when it is sent,
   so a job behind other jobs no longer runs out of time mid-run
   (`started_unknown`), and agents no longer get `busy` and race to resend.
-  The default total wait of `turbofig js` is 96 s, under the 120 s an agent's
-  shell tool allows one command.
+  The default queue wait is 95 s minus the job's run budget (at least 5 s), so
+  the total wait of `turbofig js` stays near 101 s for a run budget up to 90 s,
+  under the 120 s an agent's shell tool allows one command.
 - A UI reconnect keeps the queued jobs: they go to the new connection. An
   upgrade drain answers queued jobs `not_started` with reason `draining`.
 - `TURBOFIG_MAX_INFLIGHT` now caps screenshots only (counting the running
