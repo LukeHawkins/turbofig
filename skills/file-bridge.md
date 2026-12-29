@@ -35,6 +35,8 @@ The daemon writes the `tf.*` helper reference to `<bridge>/tf-api.md` on every s
 ## Rules
 
 - Batch many operations in one job. One write plus one read beats ten.
+- Give each agent group its own file or page where the task allows. Pass `--client <role>` when agents share a file.
+- Set a small `maxDim` on screenshots. Use `fullRes` only when you need full size.
 - Read the result once. Never loop reads in separate tool calls.
 - Shape results: return ids or compact rows, never whole nodes. The result enters your context verbatim.
 
@@ -61,7 +63,7 @@ Add `"fileKey":"<key>"` to target one of several open files. Omit it when one fi
 Errors: `{ "ok": false, "code": "...", "error": "..." }`. Act on `code`:
 
 - `not_started`: the plugin never began the job. Safe to retry. `reason` says why when the daemon's queue answered: `max_wait` (the job waited `maxWaitMs`), `lane_stalled` (the Figma main thread is blocked by an earlier job; wait about 10 s, then resend), `draining` (the daemon restarts; resend shortly).
-- `started_unknown`: the job may have run. Check the file first, then retry. Never duplicate a mutation.
+- `started_unknown`: the job may still run. A write reply carries `requestId`: send `{"op":"status","requestId":N}` for `{"job":"running"}`, `{"job":"done","reply":{...}}` or `{"job":"unknown"}`. Never resend the write: a retry can duplicate it. A read has no `requestId`: retry it.
 - `invalid_job`: the daemon could not parse the job JSON. Fix it and resend with a new id.
 - `plugin_disconnected`, `file_not_connected`: ask the user to open the plugin.
 - `busy`: wait `retryAfterMs`, then retry unchanged. Rare: every job queues in the daemon; only a full queue gives `busy`.

@@ -25,6 +25,11 @@ Releases are listed below, newest first. Unreleased changes go under [Unreleased
   budget, at least 5 s). A job past it gets
   `not_started` with reason `max_wait`: it never ran.
 
+- Agent guides (`--guide`, `guide.md`, MCP prompt, `skills/file-bridge.md`, `docs/agents.md`)
+  now tell agents to use one file or page per group, to batch operations, to
+  set a small screenshot `maxDim`, to pass `--client`, and to look up a
+  `started_unknown` write by `requestId` instead of resending it.
+
 - Late results. When a write job ends `started_unknown`, the reply now carries
   `requestId`, and the daemon keeps the job's real result when the plugin
   sends it (`LATE_RESULT`). `status` with `requestId` (`{"op":"status","requestId":N}`

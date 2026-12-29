@@ -10,6 +10,8 @@ Prefer the file bridge. It loads no MCP tool definitions. Run `turbofig js --gui
 
 Best with an agent that has a shell, such as Claude Code: one short command per job, `--shot` builds and screenshots in 1 call (optional, 800 px by default), `--timeout <seconds>` gives one long job more than the 30 s default (up to 600), `--client <role>` gives agents that share a file fair turns (the daemon runs one job at a time per file and queues the rest, up to `--max-wait`, default 95 s minus the run budget, at least 5 s), and no MCP config is needed. Chat apps use MCP instead.
 
+Give each agent group its own file or page where the task allows. Batch many operations in one job. Set a small `maxDim` on screenshots (`fullRes` only when needed). A write that ends `started_unknown` carries `requestId`: the job may still run, so send `{"op":"status","requestId":N}` for the late result and never resend the write. A read is safe to retry.
+
 With several Figma files connected, pass `--file KEY` on each job (the guide lists every file and key). The connect prompt names the file the user copied it from as the default target, not the only one: work on any connected file the user asks for.
 
 The paths there assume `~/.turbofig`. If the daemon runs with a custom `TURBOFIG_BRIDGE_DIR`, use that folder. The connect prompt (the link icon next to the file name in the plugin panel, "Copy connect prompt") shows the real path.

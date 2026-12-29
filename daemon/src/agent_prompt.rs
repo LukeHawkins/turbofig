@@ -229,14 +229,36 @@ mod tests {
         }
         assert!(g.contains("--client ROLE"), "guide lacks --client");
         assert!(g.contains("--max-wait SEC"), "guide lacks --max-wait");
+        assert!(
+            g.contains("\"requestId\""),
+            "guide lacks the late-result lookup"
+        );
+        assert!(
+            g.contains("never resend a write"),
+            "guide lacks the no-retry rule"
+        );
+        assert!(
+            g.contains("own file/page"),
+            "guide lacks the one-file-per-group rule"
+        );
         let unknown = render_guide("0.2.0", BIN, "", "/tmp/bridge", Err("daemon is old"));
         assert!(unknown.contains("unknown \u{2192} run a status job"));
         let md = render_guide_md("0.2.0", "/tmp/bridge");
         assert!(md.contains("\"client\""), "guide.md lacks the client field");
+        assert!(
+            md.contains("\"requestId\""),
+            "guide.md lacks the late-result lookup"
+        );
+        assert!(
+            md.contains("never resend a write"),
+            "guide.md lacks the no-retry rule"
+        );
         for code in ["io_error", "bridge_error", "draining", "ambiguous_target"] {
             assert!(md.contains(code), "guide.md lacks {code}");
         }
         assert!(include_str!("../../prompts/agent-prompt-mcp.txt").contains("draining"));
+        let mcp = include_str!("../../prompts/agent-prompt-mcp.txt");
+        assert!(mcp.contains("requestId") && mcp.contains("never resend a write"));
     }
 
     #[test]
