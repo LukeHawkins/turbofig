@@ -79,9 +79,9 @@ pub fn request_timeout_from_env() -> Duration {
     ))
 }
 
-/// Default per-connection admission limit: how many EXECUTE/SCREENSHOT jobs
-/// the daemon lets run at once against one plugin connection before it starts
-/// answering `busy` instead of forwarding more work. See `state::try_admit`.
+/// Default queue depth per file that `status` reports as `saturated`: jobs
+/// waiting for the file's one plugin slot (DECISIONS #60). A full queue
+/// (`lane::MAX_QUEUED_PER_FILE`) answers `busy`.
 const DEFAULT_MAX_INFLIGHT: usize = 4;
 
 /// Narrowest and widest a caller may set `TURBOFIG_MAX_INFLIGHT` to.
@@ -91,16 +91,15 @@ const MAX_MAX_INFLIGHT: usize = 32;
 /// Parse a `usize` env value, falling back to `default` when `raw` is absent
 /// or fails to parse, then clamps to `[MIN_MAX_INFLIGHT, MAX_MAX_INFLIGHT]`.
 /// The clamp always applies, even to the default and to a parsed value: a
-/// missing, unparsable, or out-of-range value never disables admission
-/// control (0) and never lets one runaway caller starve every other
-/// connection (an unbounded value).
+/// missing, unparsable, or out-of-range value never makes `status` report a
+/// file as always saturated (0) or never saturated (an unbounded value).
 fn max_inflight_or(raw: Option<&str>, default: usize) -> usize {
     raw.and_then(|v| v.parse::<usize>().ok())
         .unwrap_or(default)
         .clamp(MIN_MAX_INFLIGHT, MAX_MAX_INFLIGHT)
 }
 
-/// Read the per-connection admission limit from `TURBOFIG_MAX_INFLIGHT`.
+/// Read the `saturated` queue depth from `TURBOFIG_MAX_INFLIGHT`.
 /// Default 4. See `max_inflight_or` for the clamp.
 pub fn max_inflight_from_env() -> usize {
     max_inflight_or(

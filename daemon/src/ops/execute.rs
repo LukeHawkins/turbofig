@@ -1,15 +1,13 @@
 //! `turbofig_execute`: run JavaScript in the Figma plugin context.
 
-use crate::lane::{enter_write, Enter};
 use crate::ops::budget::{read_budget_warning, with_warning};
 use crate::ops::span::JobSpan;
-use crate::ops::{budget_ms, CallCtx};
+use crate::ops::{budget_ms, take_slot, CallCtx};
 use crate::plugin_call::{
-    busy_json, call_plugin, idempotency_error_json, plugin_disconnected_json, plugin_error_json,
-    refusal_json, CallOutcome,
+    call_plugin, idempotency_error_json, plugin_disconnected_json, plugin_error_json, CallOutcome,
 };
 use crate::routing::{resolve_route_graced, route_error_to_json};
-use crate::state::{AppState, MAX_RETRY_AFTER_MS};
+use crate::state::AppState;
 use serde_json::{json, Value};
 use std::sync::Arc;
 use std::time::Duration;
@@ -142,23 +140,9 @@ pub async fn run_execute(
         code.len() as u64,
     );
     let budget = ctx.run_budget(state.request_timeout);
-    let admitted = match enter_write(&cell, ctx.client_key()) {
-        Enter::Ready(a) => a,
-        Enter::Wait(handle) => match handle.wait(ctx.max_wait(budget)).await {
-            Ok(a) => a,
-            Err(r) => {
-                let reply = refusal_json(r);
-                span.finish(&reply);
-                return reply;
-            }
-        },
-        Enter::Busy(depth) => {
-            let reply = busy_json(depth, MAX_RETRY_AFTER_MS);
-            span.finish(&reply);
-            return reply;
-        }
-        Enter::Refused(r) => {
-            let reply = refusal_json(r);
+    let admitted = match take_slot(&cell, ctx, budget).await {
+        Ok(a) => a,
+        Err(reply) => {
             span.finish(&reply);
             return reply;
         }
@@ -620,6 +604,90 @@ mod tests {
         assert_eq!(v["reason"], json!("max_wait"));
         let waited = t0.elapsed();
         assert!(waited >= Duration::from_secs(20) && waited < Duration::from_millis(20_500));
+    }
+
+    #[tokio::test]
+    async fn reads_wait_for_a_running_write_and_go_out_one_at_a_time() {
+        // DECISIONS #60: every plugin job takes the file's one slot. A read
+        // sent beside a write would run in the plugin's queue ahead of the
+        // next write and eat its deadline. Here the write runs first, then
+        // the selection read, then the screenshot, one frame at a time.
+        use crate::ops::{run_get_selection, run_screenshot};
+        let state = Arc::new(AppState::with_timeout(Duration::from_secs(5)));
+        let (conn, mut rx) = plugin_on(&state, "fk1");
+        let write = {
+            let state = state.clone();
+            tokio::spawn(async move { run_execute(&state, &CallCtx::default(), None, "1").await })
+        };
+        let first = rx.recv().await.expect("the write is sent");
+        assert_eq!(frame_type(&first), "EXECUTE");
+        let selection = {
+            let state = state.clone();
+            tokio::spawn(async move {
+                run_get_selection(&state, &CallCtx::default(), Some("fk1"), None, None).await
+            })
+        };
+        wait_for_queued(&state, conn, 1).await;
+        let shot = {
+            let state = state.clone();
+            tokio::spawn(async move {
+                run_screenshot(
+                    &state,
+                    &CallCtx::default(),
+                    Some("fk1"),
+                    1.0,
+                    None,
+                    "inline",
+                    None,
+                    800,
+                    false,
+                )
+                .await
+            })
+        };
+        wait_for_queued(&state, conn, 2).await;
+        assert!(rx.try_recv().is_err(), "no read is sent beside the write");
+
+        state.resolve(request_id(&first), conn, json!({"ok": true}));
+        assert_eq!(write.await.unwrap(), json!({"ok": true}));
+        let second = rx.recv().await.expect("the selection read is sent next");
+        assert_eq!(frame_type(&second), "GET_SELECTION");
+        assert!(rx.try_recv().is_err(), "the screenshot waits for the read");
+        state.resolve(
+            request_id(&second),
+            conn,
+            json!({"ok": true, "selection": []}),
+        );
+        assert_eq!(
+            selection.await.unwrap(),
+            json!({"ok": true, "selection": []})
+        );
+        let third = rx.recv().await.expect("the screenshot is sent last");
+        assert_eq!(frame_type(&third), "SCREENSHOT");
+        state.resolve(
+            request_id(&third),
+            conn,
+            json!({"ok": true, "png": "AAAA", "w": 10, "h": 10}),
+        );
+        assert_eq!(shot.await.unwrap()["ok"], json!(true));
+        assert_eq!(state.queue_stats(conn).in_flight, 0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_read_past_its_queue_wait_is_not_started_and_never_sent() {
+        let state = Arc::new(AppState::with_timeout(Duration::from_secs(90)));
+        let (_conn, mut rx) = plugin_on(&state, "fk1");
+        let _running = {
+            let state = state.clone();
+            tokio::spawn(async move { run_execute(&state, &CallCtx::default(), None, "1").await })
+        };
+        rx.recv().await.expect("the write is sent");
+        let v = crate::ops::run_get_selection(&state, &CallCtx::default(), Some("fk1"), None, None)
+            .await;
+        // The default wait for a 90 s budget is the 5 s floor.
+        assert_eq!(v["code"], json!("not_started"));
+        assert_eq!(v["reason"], json!("max_wait"));
+        assert!(rx.try_recv().is_err(), "the read was never sent");
     }
 
     fn frame_type(frame: &str) -> String {

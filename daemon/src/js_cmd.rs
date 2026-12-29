@@ -65,7 +65,7 @@ pub fn build_job(stdin: &str, file_key: Option<&str>, timeout_ms: Option<u64>) -
 
 /// `build_job` with every flag. A field already in the job wins over its
 /// flag. `client` goes on `execute` and `screenshot` jobs, `maxWaitMs` on
-/// `execute` jobs only (only write jobs wait in the daemon's queue).
+/// `execute` jobs only (a read waits in the same queue, with the default wait).
 pub fn build_job_with(stdin: &str, flags: &JobFlags) -> Value {
     let trimmed = stdin.trim();
     if trimmed.starts_with('{') {
@@ -107,7 +107,7 @@ pub fn build_job_with(stdin: &str, flags: &JobFlags) -> Value {
 /// How long a job may wait in the daemon's write queue before it is sent.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum QueueWait {
-    /// The job never queues: every op but `execute`.
+    /// The job never queues: `status` and `files`.
     None,
     /// The job's own clamped `maxWaitMs`.
     Explicit(Duration),
@@ -129,9 +129,13 @@ impl QueueWait {
 }
 
 /// The queue wait a job carries: its clamped `maxWaitMs`, else the daemon
-/// default. None for every op but `execute`, which never queues.
+/// default. Every plugin job queues for the file's one slot (DECISIONS #60);
+/// `status` and `files` never do.
 fn job_queue_wait(job: &Value) -> QueueWait {
-    if job.get("op").and_then(Value::as_str) != Some("execute") {
+    if !matches!(
+        job.get("op").and_then(Value::as_str),
+        Some("execute" | "screenshot" | "get_selection")
+    ) {
         return QueueWait::None;
     }
     match job.get("maxWaitMs").and_then(Value::as_u64) {
@@ -1544,9 +1548,15 @@ mod tests {
             job_queue_wait(&json!({"op": "execute", "maxWaitMs": 1})),
             QueueWait::Explicit(Duration::from_secs(1))
         );
+        assert_eq!(job_queue_wait(&json!({"op": "status"})), QueueWait::None);
+        // A read waits for the file's one slot too, so its wait covers it.
         assert_eq!(
             job_queue_wait(&json!({"op": "screenshot"})),
-            QueueWait::None
+            QueueWait::Default
+        );
+        assert_eq!(
+            job_queue_wait(&json!({"op": "get_selection"})),
+            QueueWait::Default
         );
         assert_eq!(
             job_queue_wait(&json!({"op": "execute"})),
@@ -1574,7 +1584,10 @@ mod tests {
         assert_eq!(job["maxWaitMs"], json!(20_000));
         let job = build_job_with("{\"op\":\"screenshot\"}", &flags);
         assert_eq!(job["client"], json!("builder"));
-        assert!(job.get("maxWaitMs").is_none(), "screenshots never queue");
+        assert!(
+            job.get("maxWaitMs").is_none(),
+            "maxWaitMs is for execute jobs only"
+        );
         let job = build_job_with("{\"op\":\"status\"}", &flags);
         assert_eq!(job, json!({"op": "status"}));
         let job = build_job_with(

@@ -80,12 +80,6 @@ fn random_counter_start() -> u64 {
     1 + (r % ((1u64 << 40) - 1))
 }
 
-/// Default hint, in milliseconds, given back on a `busy` admission rejection
-/// for a file with the smallest possible queue depth. Scaled up by
-/// queue depth (see `try_admit_read`) and capped at `MAX_RETRY_AFTER_MS`, so
-/// a caller retrying on the hint backs off further the busier the lane is,
-/// without ever asking it to wait an unreasonable amount of time.
-pub(crate) const BASE_RETRY_AFTER_MS: u64 = 250;
 /// Longest `retryAfterMs` hint a `busy` rejection ever gives.
 pub(crate) const MAX_RETRY_AFTER_MS: u64 = 4_000;
 
@@ -101,9 +95,10 @@ pub(crate) struct QueueStats {
     /// Requests of any kind (STATUS, EXECUTE, GET_SELECTION, SCREENSHOT)
     /// currently sent to the plugin and awaiting its RESULT.
     pub pending_jobs: usize,
-    /// The write job holding the slot plus the SCREENSHOT jobs admitted.
+    /// 1 while a job holds the file's plugin slot (a write, a screenshot or a
+    /// selection read), else 0.
     pub in_flight: usize,
-    /// Write jobs waiting in the daemon for the file's write slot.
+    /// Jobs waiting in the daemon for the file's plugin slot.
     pub queued: usize,
     /// Age, in milliseconds, of the oldest currently-pending request on this
     /// file. `None` when nothing is pending.
@@ -111,71 +106,11 @@ pub(crate) struct QueueStats {
     /// Milliseconds since an admitted job on this file last completed.
     /// `None` when none ever has.
     pub last_job_completed_ago_ms: Option<u64>,
-    /// True when a new job would get `busy` right now: the write queue is
-    /// full, or the screenshot cap is reached.
+    /// True when the file's queue holds `TURBOFIG_MAX_INFLIGHT` jobs or more
+    /// (a new job waits long), or is full (a new job gets `busy`).
     pub saturated: bool,
     /// True while the file's plugin is stalled (`lane::Lane::stalled`).
     pub stalled: bool,
-}
-
-/// An error returned by `try_admit_read` when a file's lane is already at
-/// its screenshot cap.
-#[derive(Debug)]
-pub(crate) struct BusyInfo {
-    /// Jobs currently admitted on the lane that rejected this one.
-    pub queue_depth: usize,
-    /// How long, in milliseconds, the caller should wait before retrying.
-    pub retry_after_ms: u64,
-}
-
-/// RAII guard returned by `try_admit_read`. Releases this screenshot's slot
-/// in its file's lane on drop (including an early return or a panic
-/// unwind), so a call site never has to release by hand.
-pub(crate) struct ReadGuard {
-    lane: Option<Arc<LaneCell>>,
-}
-
-impl std::fmt::Debug for ReadGuard {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("ReadGuard")
-            .field("lane", &self.lane.as_ref().map(|l| l.key.as_str()))
-            .finish()
-    }
-}
-
-impl Drop for ReadGuard {
-    fn drop(&mut self) {
-        if let Some(cell) = &self.lane {
-            let mut lane = cell.lock();
-            lane.reads_out = lane.reads_out.saturating_sub(1);
-            lane.last_completed = Some(Instant::now());
-        }
-    }
-}
-
-/// Try to admit one SCREENSHOT job onto the lane of `conn_id`'s file.
-///
-/// Screenshots keep the admission rule from before the write queue: at most
-/// `max_inflight` jobs out per file, counting the write job that holds the
-/// slot; one more gets `busy` at once. Write jobs never call this: they wait
-/// for the file's write slot (`lane::enter_write`). STATUS and GET_SELECTION
-/// never call either. A connection that is already gone is admitted with no
-/// lane: its job then fails as "not connected" without reaching a plugin.
-pub(crate) fn try_admit_read(state: &Arc<AppState>, conn_id: u64) -> Result<ReadGuard, BusyInfo> {
-    let Some(cell) = state.lane_of(conn_id) else {
-        return Ok(ReadGuard { lane: None });
-    };
-    let mut lane = cell.lock();
-    let out = lane.reads_out + usize::from(lane.write_busy);
-    if out >= state.max_inflight {
-        return Err(BusyInfo {
-            queue_depth: out,
-            retry_after_ms: (BASE_RETRY_AFTER_MS * out as u64).min(MAX_RETRY_AFTER_MS),
-        });
-    }
-    lane.reads_out += 1;
-    drop(lane);
-    Ok(ReadGuard { lane: Some(cell) })
 }
 
 /// Removes `cell` from `lanes` when it is still the entry for its key.
@@ -299,8 +234,9 @@ pub struct AppState {
     /// counters. Read-locked for one hash lookup per job; write-locked only
     /// when a file's first connection names it or its last one closes.
     lanes: Arc<RwLock<HashMap<String, Arc<LaneCell>>>>,
-    /// Screenshot admission cap per file, read once at construction from
-    /// `TURBOFIG_MAX_INFLIGHT` (see `config::max_inflight_from_env`).
+    /// Queue depth per file that `status` reports as `saturated`, read once
+    /// at construction from `TURBOFIG_MAX_INFLIGHT` (see
+    /// `config::max_inflight_from_env`).
     max_inflight: usize,
     /// When any plugin connection last closed, regardless of which file. Used
     /// only to report `lastDisconnectAgoMs` in `turbofig_status`'s "no plugin
@@ -389,9 +325,9 @@ impl AppState {
     }
 
     /// Create a new AppState exactly like `with_timeout`, but with an
-    /// explicit admission-control cap instead of reading
-    /// `TURBOFIG_MAX_INFLIGHT`. Lets a test exercise `try_admit_read`'s `busy`
-    /// rejection deterministically, regardless of the process environment.
+    /// explicit `saturated` queue depth instead of reading
+    /// `TURBOFIG_MAX_INFLIGHT`. Lets a test exercise `saturated`
+    /// deterministically, regardless of the process environment.
     pub fn with_timeout_and_max_inflight(d: Duration, max_inflight: usize) -> Self {
         Self::build(d, None, random_token_hex(), None, max_inflight)
     }
@@ -1043,7 +979,7 @@ impl AppState {
         let lane = cell.lock();
         let pending_jobs = lane.pending.len();
         let oldest = lane.pending.values().map(|e| e.registered_at).min();
-        let in_flight = lane.reads_out + usize::from(lane.write_busy);
+        let in_flight = usize::from(lane.write_busy);
         let queued = lane.queue.len();
         let stalled = lane.stalled;
         let last_completed = lane.last_completed;
@@ -1056,7 +992,7 @@ impl AppState {
             oldest_pending_age_ms: oldest.map(|i| now.duration_since(i).as_millis() as u64),
             last_job_completed_ago_ms: last_completed
                 .map(|i| now.duration_since(i).as_millis() as u64),
-            saturated: in_flight >= self.max_inflight || queued >= crate::lane::MAX_QUEUED_PER_FILE,
+            saturated: queued >= self.max_inflight || queued >= crate::lane::MAX_QUEUED_PER_FILE,
             stalled,
         }
     }
@@ -1844,47 +1780,39 @@ mod tests {
     }
 
     #[test]
-    fn try_admit_allows_up_to_max_inflight_then_rejects_as_busy() {
-        let (state, ids) = admission_state(2, &["fk1"]);
-        let g1 = try_admit_read(&state, ids[0]).expect("first admit must succeed");
-        let g2 = try_admit_read(&state, ids[0]).expect("second admit must succeed");
-        let busy =
-            try_admit_read(&state, ids[0]).expect_err("third admit on the same lane must be busy");
-        assert_eq!(busy.queue_depth, 2);
-        assert!(busy.retry_after_ms > 0);
-        drop(g1);
-        let g3 = try_admit_read(&state, ids[0]).expect("a released slot must be admittable again");
-        drop(g2);
-        drop(g3);
-    }
-
-    #[test]
-    fn try_admit_tracks_each_file_independently() {
-        let (state, ids) = admission_state(1, &["fk1", "fk2"]);
-        let _g1 = try_admit_read(&state, ids[0]).expect("file 1 admits");
-        let _g2 = try_admit_read(&state, ids[1]).expect("file 2's lane is independent of file 1's");
-    }
-
-    #[test]
-    fn two_windows_on_one_file_share_one_lane() {
+    fn two_windows_on_one_file_share_one_plugin_slot() {
         let (state, ids) = admission_state(1, &["dup", "dup"]);
-        let _g1 = try_admit_read(&state, ids[0]).expect("first window admits");
+        let c0 = state.lane_of(ids[0]).unwrap();
+        let c1 = state.lane_of(ids[1]).unwrap();
+        assert!(Arc::ptr_eq(&c0, &c1));
+        let held = match crate::lane::enter_write(&c0, "") {
+            crate::lane::Enter::Ready(a) => a,
+            _ => panic!("a free slot is granted at once"),
+        };
         assert!(
-            try_admit_read(&state, ids[1]).is_err(),
-            "the second window's job counts against the same file lane"
+            matches!(
+                crate::lane::enter_write(&c1, ""),
+                crate::lane::Enter::Wait(_)
+            ),
+            "the second window's job waits for the same file's slot"
         );
+        drop(held);
     }
 
     #[test]
-    fn admit_guard_drop_releases_the_slot_and_records_last_completed() {
+    fn a_slot_ticket_drop_frees_the_slot_and_records_last_completed() {
         let (state, ids) = admission_state(1, &["fk1"]);
+        let cell = state.lane_of(ids[0]).unwrap();
         let stats_before = state.queue_stats(ids[0]);
         assert_eq!(stats_before.in_flight, 0);
         assert!(stats_before.last_job_completed_ago_ms.is_none());
 
-        let guard = try_admit_read(&state, ids[0]).expect("admit must succeed");
+        let admitted = match crate::lane::enter_write(&cell, "") {
+            crate::lane::Enter::Ready(a) => a,
+            _ => panic!("a free slot is granted at once"),
+        };
         assert_eq!(state.queue_stats(ids[0]).in_flight, 1);
-        drop(guard);
+        drop(admitted);
 
         let stats_after = state.queue_stats(ids[0]);
         assert_eq!(stats_after.in_flight, 0);
@@ -1892,11 +1820,18 @@ mod tests {
     }
 
     #[test]
-    fn queue_stats_saturated_matches_the_configured_max_inflight() {
-        let (state, ids) = admission_state(1, &["fk1"]);
+    fn queue_stats_saturated_when_the_queue_reaches_max_inflight() {
+        let (state, ids) = admission_state(2, &["fk1"]);
+        let cell = state.lane_of(ids[0]).unwrap();
         assert!(!state.queue_stats(ids[0]).saturated);
-        let _guard = try_admit_read(&state, ids[0]).expect("admit must succeed");
-        assert!(state.queue_stats(ids[0]).saturated);
+        let held = crate::lane::enter_write(&cell, "");
+        let w1 = crate::lane::enter_write(&cell, "a");
+        assert!(!state.queue_stats(ids[0]).saturated, "1 waiter of 2");
+        let w2 = crate::lane::enter_write(&cell, "b");
+        let stats = state.queue_stats(ids[0]);
+        assert_eq!((stats.in_flight, stats.queued), (1, 2));
+        assert!(stats.saturated, "2 waiters reach the limit");
+        drop((held, w1, w2));
     }
 
     #[tokio::test]

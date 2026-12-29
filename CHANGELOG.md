@@ -45,8 +45,11 @@ Releases are listed below, newest first. Unreleased changes go under [Unreleased
   under the 120 s an agent's shell tool allows one command.
 - A UI reconnect keeps the queued jobs: they go to the new connection. An
   upgrade drain answers queued jobs `not_started` with reason `draining`.
-- `TURBOFIG_MAX_INFLIGHT` now caps screenshots only (counting the running
-  `execute`).
+- `screenshot` and `get_selection` take the same one slot per file and wait in
+  the same queue as `execute`. Before, reads ran in the plugin queue ahead of
+  the next write and used up its run budget. `busy` now means only a full queue
+  (256 jobs). `TURBOFIG_MAX_INFLIGHT` limits nothing any more: it sets the
+  queue depth at which `status` reports `saturated`.
 - A file whose Figma main thread is blocked fails its queued jobs at once
   with `not_started`, reason `lane_stalled`, instead of one by one. The daemon
   sends a `STATUS` probe when a job passes its run budget; the running job is

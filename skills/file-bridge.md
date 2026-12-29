@@ -64,7 +64,7 @@ Errors: `{ "ok": false, "code": "...", "error": "..." }`. Act on `code`:
 - `started_unknown`: the job may have run. Check the file first, then retry. Never duplicate a mutation.
 - `invalid_job`: the daemon could not parse the job JSON. Fix it and resend with a new id.
 - `plugin_disconnected`, `file_not_connected`: ask the user to open the plugin.
-- `busy`: wait `retryAfterMs`, then retry unchanged. Rare: execute jobs queue in the daemon; only a full queue or too many screenshots at once give `busy`.
+- `busy`: wait `retryAfterMs`, then retry unchanged. Rare: every job queues in the daemon; only a full queue gives `busy`.
 - `result_too_large`: the reply exceeded 16 MiB. Shape the request or use screenshot file mode.
 - `invalid_job`: the job file is wrong (bad op, bad field, malformed JSON, too large, id too long). An id over 200 bytes is rejected, and the reply is named `<first 100 bytes of the id>.idtoolong.json`. Fix the job. Do not resend it unchanged.
 - `io_error`: the daemon could not read the job file. Retry later.

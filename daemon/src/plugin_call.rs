@@ -129,10 +129,9 @@ pub(crate) fn refusal_json(r: crate::lane::Refusal) -> Value {
     })
 }
 
-/// Builds the caller-facing JSON for an admission-control rejection (see
-/// `state::try_admit_read`, and a full write queue). `queue_depth` is how
-/// many jobs are already admitted or queued on the lane that rejected this
-/// one; `retry_after_ms` is the daemon's own backoff hint.
+/// Builds the caller-facing JSON for a full queue (`lane::enter_write`).
+/// `queue_depth` is how many jobs are already out or queued on the lane that
+/// rejected this one; `retry_after_ms` is the daemon's own backoff hint.
 pub(crate) fn busy_json(queue_depth: usize, retry_after_ms: u64) -> Value {
     serde_json::json!({
         "ok": false,

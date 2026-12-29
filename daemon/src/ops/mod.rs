@@ -11,6 +11,11 @@ mod selection;
 mod span;
 mod status;
 
+use crate::lane::{enter_write, Admitted, Enter, LaneCell};
+use crate::plugin_call::{busy_json, refusal_json};
+use crate::state::MAX_RETRY_AFTER_MS;
+use serde_json::Value;
+use std::sync::Arc;
 use std::time::Duration;
 
 /// Per-call context shared by the plugin ops: how the call is routed, who
@@ -86,6 +91,29 @@ impl CallCtx<'_> {
     /// unnamed callers).
     pub(crate) fn client_key(&self) -> &str {
         self.client.unwrap_or("")
+    }
+}
+
+/// Takes the file's one plugin slot for a job (DECISIONS #60): a write, a
+/// screenshot or a selection read. The plugin runs every job in one queue and
+/// stamps each deadline when the job arrives, so the daemon sends one job at
+/// a time per file and the rest wait here, in the fair queue, with the run
+/// budget still whole. On a free file this is one lock and no wait. `Err`
+/// carries the reply for a job that never got the slot (queue wait past,
+/// stalled, draining, queue full); the job was never sent.
+pub(crate) async fn take_slot(
+    cell: &Arc<LaneCell>,
+    ctx: &CallCtx<'_>,
+    budget: Duration,
+) -> Result<Admitted, Value> {
+    match enter_write(cell, ctx.client_key()) {
+        Enter::Ready(a) => Ok(a),
+        Enter::Wait(handle) => handle
+            .wait(ctx.max_wait(budget))
+            .await
+            .map_err(refusal_json),
+        Enter::Busy(depth) => Err(busy_json(depth, MAX_RETRY_AFTER_MS)),
+        Enter::Refused(r) => Err(refusal_json(r)),
     }
 }
 

@@ -3,13 +3,12 @@
 use crate::image;
 use crate::ops::budget::{inline_screenshot_warning, with_warning};
 use crate::ops::span::JobSpan;
-use crate::ops::{budget_ms, CallCtx};
+use crate::ops::{budget_ms, take_slot, CallCtx};
 use crate::plugin_call::{
-    busy_json, call_plugin, idempotency_error_json, plugin_disconnected_json, plugin_error_json,
-    CallOutcome,
+    call_plugin, idempotency_error_json, plugin_disconnected_json, plugin_error_json, CallOutcome,
 };
 use crate::routing::{resolve_route_graced, route_error_to_json};
-use crate::state::{try_admit_read, AppState};
+use crate::state::AppState;
 use base64::engine::general_purpose::STANDARD as B64;
 use base64::Engine as _;
 use serde_json::{json, Value};
@@ -28,8 +27,10 @@ const MAX_SCALE: f64 = 4.0;
 /// Plugin replies with ok:false -> `{"ok":false,"code":"...","error":"..."}`.
 /// Timeout or mid-call disconnect -> `code":"not_started"`/`"started_unknown"`
 ///   (see `plugin_call::idempotency_error_json`).
-/// Lane already at the screenshot cap -> `code":"busy"` (see
-///   `state::try_admit_read`), without ever reaching the plugin.
+/// The file's one plugin slot is taken -> the call waits in the daemon's fair
+///   queue (`ops::take_slot`, DECISIONS #60), then runs with its whole run
+///   budget. A queue past its wait, or full, answers `not_started` (with a
+///   `reason`) or `busy` without reaching the plugin.
 /// On success with return_mode "inline": returns `{"ok":true,"w":w,"h":h,"png":<base64>}`.
 /// On success with return_mode "file": decodes base64, writes to
 ///   `output_dir/<requestId>-<base36 millis>.png`, returns `{"ok":true,"path":"...","w":w,"h":h}`.
@@ -50,22 +51,31 @@ pub async fn run_screenshot(
 ) -> Value {
     let entered = std::time::Instant::now();
     let session_id = ctx.session_id;
-    let (conn_id, tx, fk, _) = match resolve_route_graced(state, session_id, file_key).await {
+    let (conn_id, _, fk, _) = match resolve_route_graced(state, session_id, file_key).await {
         Ok(r) => r,
         Err(e) => return route_error_to_json(e),
     };
-
-    let _admit = match try_admit_read(state, conn_id) {
-        Ok(guard) => guard,
-        Err(busy) => return busy_json(busy.queue_depth, busy.retry_after_ms),
+    let Some(cell) = state.lane_of(conn_id) else {
+        return plugin_disconnected_json();
     };
 
     let mut span = JobSpan::start(state, "screenshot", &fk, ctx.client, entered, 0);
+    let budget = ctx.run_budget(state.request_timeout);
+    // The file's one plugin slot (DECISIONS #60): a screenshot waits behind a
+    // running write, and a write never waits behind reads in the plugin.
+    let admitted = match take_slot(&cell, ctx, budget).await {
+        Ok(a) => a,
+        Err(reply) => {
+            span.finish(&reply);
+            return reply;
+        }
+    };
+    let _slot = admitted.ticket;
+    let (conn_id, tx) = (admitted.conn_id, admitted.tx);
     // The job body runs in a block so each early `return` is the reply the
     // span records.
     let reply = async {
         let scale = scale.clamp(MIN_SCALE, MAX_SCALE);
-        let budget = ctx.run_budget(state.request_timeout);
         let max_dim = max_dim.max(1);
         let request = screenshot_frame(
             scale,

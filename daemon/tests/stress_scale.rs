@@ -764,7 +764,20 @@ async fn run_mixed(
     assert!(reads.other.is_empty(), "read replies: {:?}", reads.other);
     assert_eq!(tally.wrong_token, 0, "a write got another job's token");
     assert_eq!(tally.gave_up + reads.gave_up, 0, "a job never succeeded");
-    assert_eq!(tally.ok + tally.started_unknown, writers * writes);
+    // Every plugin job takes the file's one slot (DECISIONS #60), so the
+    // plugin queue never holds two jobs and no job loses its budget behind
+    // another: nothing is busy, expired or timed out, for writes and reads.
+    assert_eq!(
+        (tally.busy, tally.not_started, tally.started_unknown),
+        (0, 0, 0),
+        "a write was refused or timed out beside reads"
+    );
+    assert_eq!(tally.ok, writers * writes);
+    assert_eq!(
+        (reads.busy, reads.not_started, reads.started_unknown),
+        (0, 0, 0),
+        "a read was refused or timed out beside writes"
+    );
     assert_eq!(
         reads.ok,
         shot_agents * shots + sel_agents * sels,

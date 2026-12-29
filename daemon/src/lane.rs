@@ -193,8 +193,6 @@ pub(crate) struct Lane {
     /// Set after a write job ended `started_unknown`. While set, nothing is
     /// granted and a new write job waits. See `Hold`.
     pub hold: Option<Hold>,
-    /// SCREENSHOT jobs admitted and not yet finished.
-    pub reads_out: usize,
     /// When an admitted job last finished.
     pub last_completed: Option<Instant>,
 }

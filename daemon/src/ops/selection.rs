@@ -2,7 +2,7 @@
 
 use crate::ops::budget::{read_budget_warning, with_warning};
 use crate::ops::span::JobSpan;
-use crate::ops::CallCtx;
+use crate::ops::{take_slot, CallCtx};
 use crate::plugin_call::{
     call_plugin, idempotency_error_json, plugin_disconnected_json, plugin_error_json, CallOutcome,
 };
@@ -20,8 +20,11 @@ use std::sync::Arc;
 ///   (see `plugin_call::idempotency_error_json`). Read-only, so either is
 ///   always safe to retry regardless of which one comes back.
 ///
-/// GET_SELECTION never goes through admission control or the write queue:
-/// a read must never queue behind a saturated EXECUTE/SCREENSHOT lane.
+/// GET_SELECTION takes the file's one plugin slot like every plugin job
+/// (`ops::take_slot`, DECISIONS #60). The plugin runs all jobs in one queue
+/// and stamps each deadline on arrival, so a read sent beside a write would
+/// eat the write's run budget. It waits in the daemon's fair queue instead,
+/// and runs with its whole run budget.
 ///
 /// `fields` adds named node properties to each item beyond the base seven.
 /// `depth` controls child traversal (0 = top-level only, clamped to 5).
@@ -38,13 +41,26 @@ pub async fn run_get_selection(
 ) -> Value {
     let entered = std::time::Instant::now();
     let session_id = ctx.session_id;
-    let (conn_id, tx, fk, _) = match resolve_route_graced(state, session_id, file_key).await {
+    let (conn_id, _, fk, _) = match resolve_route_graced(state, session_id, file_key).await {
         Ok(r) => r,
         Err(e) => return route_error_to_json(e),
     };
 
+    let Some(cell) = state.lane_of(conn_id) else {
+        return plugin_disconnected_json();
+    };
     let mut span = JobSpan::start(state, "get_selection", &fk, ctx.client, entered, 0);
-    let timeout_ms = state.request_timeout.as_millis().min(u128::from(u64::MAX)) as u64;
+    let budget = state.request_timeout;
+    let admitted = match take_slot(&cell, ctx, budget).await {
+        Ok(a) => a,
+        Err(reply) => {
+            span.finish(&reply);
+            return reply;
+        }
+    };
+    let _slot = admitted.ticket;
+    let (conn_id, tx) = (admitted.conn_id, admitted.tx);
+    let timeout_ms = budget.as_millis().min(u128::from(u64::MAX)) as u64;
     let mut request = json!({
         "type": "GET_SELECTION",
         "sessionId": session_id.unwrap_or(""),
@@ -58,7 +74,7 @@ pub async fn run_get_selection(
     }
 
     span.sent();
-    let (id, outcome) = call_plugin(state, conn_id, &tx, request, state.request_timeout).await;
+    let (id, outcome) = call_plugin(state, conn_id, &tx, request, budget).await;
     span.set_id(id);
 
     let reply = match outcome {
