@@ -765,6 +765,10 @@ pub(crate) async fn process_job(
             crate::ops::run_execute(state, &ctx, p.file_key.as_deref(), &p.code).await
         }
         Job::GetSelection(p) => {
+            let ctx = CallCtx {
+                max_wait: p.max_wait_ms.map(Duration::from_millis),
+                ..ctx
+            };
             crate::ops::run_get_selection(
                 state,
                 &ctx,
@@ -777,6 +781,7 @@ pub(crate) async fn process_job(
         Job::Screenshot(p) => {
             let ctx = CallCtx {
                 timeout: p.timeout_ms.map(Duration::from_millis),
+                max_wait: p.max_wait_ms.map(Duration::from_millis),
                 client: p.client.as_deref().or(ctx.client),
                 ..ctx
             };
@@ -1140,6 +1145,36 @@ fn is_daemon_outbox_name(name: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A screenshot or selection job honors its `maxWaitMs` in the file's queue
+    /// (the CLI's `--shot` and the CLI's wait rely on it).
+    #[tokio::test]
+    async fn read_jobs_honor_max_wait_ms_in_the_queue() {
+        let state = Arc::new(AppState::with_timeout(Duration::from_secs(5)));
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+        let conn = state.add_connection(tx);
+        state.set_connection_info(conn, "fk1".to_owned(), "fk1".to_owned());
+        let long = CallCtx {
+            timeout: Some(Duration::from_secs(60)),
+            ..Default::default()
+        };
+        let _running = {
+            let state = state.clone();
+            tokio::spawn(async move { crate::ops::run_execute(&state, &long, None, "1").await })
+        };
+        rx.recv().await.expect("the write is sent");
+        for raw in [
+            serde_json::json!({"op": "screenshot", "maxWaitMs": 1000}),
+            serde_json::json!({"op": "get_selection", "maxWaitMs": 1000}),
+        ] {
+            let t0 = std::time::Instant::now();
+            let job = job::Job::parse(&raw).expect("parse");
+            let v = process_job(job, &state, CallCtx::default(), None).await;
+            assert_eq!(v["reason"], serde_json::json!("max_wait"), "{raw}");
+            assert!(t0.elapsed() < Duration::from_secs(5), "{raw}");
+        }
+        assert!(rx.try_recv().is_err(), "no read was sent");
+    }
 
     /// Drop the sender before the loop starts. The loop must immediately return
     /// Err (not Ok) when it discovers the channel is closed on the first recv.

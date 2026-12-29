@@ -63,6 +63,14 @@ Releases are listed below, newest first. Unreleased changes go under [Unreleased
   write queue keep their connection open, and 20 files with 5 agents each
   need about 100.
 
+### Fixed
+
+- `turbofig js --shot` prints line 1 before the screenshot job starts, so a
+  shell timeout during the screenshot never hides a result. The screenshot job
+  takes the rest of the 95 s total as its queue wait, and carries `client` and
+  `timeoutMs` from the execute. `screenshot` and `get_selection` jobs now honor
+  `maxWaitMs` on `POST /job` and the file bridge.
+
 ## [0.2.2] - 2026-11-30
 
 ### Changed

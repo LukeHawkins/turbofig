@@ -583,10 +583,30 @@ fn execute(
         file_key,
         ..Default::default()
     };
-    execute_with(dir, text, &flags, shot, None, wait, alive, None)
+    let mut emitted = Vec::new();
+    let (rest, code) = execute_with(
+        dir,
+        text,
+        &flags,
+        shot,
+        None,
+        wait,
+        alive,
+        None,
+        &mut |b| emitted.extend_from_slice(b),
+        &|_| (None, wait),
+    );
+    emitted.extend_from_slice(&rest);
+    (emitted, code)
 }
 
 /// `execute` with an optional claim grace for each job (Legacy mode).
+///
+/// With `--shot`, line 1 goes to `emit` (the caller writes and flushes it)
+/// before the screenshot job starts, so a shell kill during the screenshot
+/// never loses it. The returned bytes are then the screenshot line only.
+/// `shot_plan` maps the time spent so far to the screenshot job's
+/// `maxWaitMs` and the CLI wait for it.
 #[allow(clippy::too_many_arguments)]
 fn execute_with(
     dir: &Path,
@@ -597,7 +617,10 @@ fn execute_with(
     wait: Duration,
     alive: &mut dyn FnMut() -> bool,
     claim_grace: Option<Duration>,
+    emit: &mut dyn FnMut(&[u8]),
+    shot_plan: &dyn Fn(Duration) -> (Option<u64>, Duration),
 ) -> (Vec<u8>, i32) {
+    let started = Instant::now();
     let job = build_job_with(text, flags);
     if shot && job["op"] != json!("execute") {
         eprintln!("turbofig js: --shot works only with JS code or an execute job");
@@ -611,14 +634,15 @@ fn execute_with(
         );
         return (Vec::new(), 2);
     }
-    let (mut out, code) = run_job_with(dir, &job, wait, alive, claim_grace);
+    let (out, code) = run_job_with(dir, &job, wait, alive, claim_grace);
     if !shot || code != 0 {
         return (out, code);
     }
-    let first = out.clone();
-    let Some(target) = shot_target(&first) else {
+    let Some(target) = shot_target(&out) else {
         return (out, 0);
     };
+    // Line 1 leaves now: the screenshot may wait in the file's queue.
+    emit(&out);
     // Exit rule: the exit code reflects line 1 only. Line 1 was a result, so
     // the code ran and the exit is 0, whatever happens to the screenshot. A
     // screenshot failure is one `shot_failed` line that never says "resend".
@@ -630,21 +654,42 @@ fn execute_with(
         }
         Some(id) => {
             let mut shot_job = json!({"op": "screenshot", "nodeId": id});
-            if let Some(key) = job.get("fileKey") {
-                shot_job["fileKey"] = key.clone();
+            for field in ["fileKey", "client", "timeoutMs"] {
+                if let Some(v) = job.get(field) {
+                    shot_job[field] = v.clone();
+                }
             }
             if let Some(dim) = shot_dim {
                 shot_job["maxDim"] = json!(dim);
             }
-            let (line, _) = run_job_with(dir, &shot_job, wait, alive, claim_grace);
+            let (queue_ms, shot_wait) = shot_plan(started.elapsed());
+            if let Some(ms) = queue_ms {
+                shot_job["maxWaitMs"] = json!(ms);
+            }
+            let (line, _) = run_job_with(dir, &shot_job, shot_wait, alive, claim_grace);
             shot_second_line(&line)
         }
     };
-    out.extend_from_slice(&second);
+    let mut out = second;
     if out.last() != Some(&b'\n') {
         out.push(b'\n');
     }
     (out, 0)
+}
+
+/// The screenshot job of `--shot` shares the 95 s total with line 1: its
+/// queue wait is what is left of the total after the time spent and its own
+/// run budget `run` (at least 1 s). The CLI wait adds the same grace and
+/// margin as `result_wait`, so the daemon answers first.
+fn shot_plan(spent: Duration, run: Duration) -> (u64, Duration) {
+    let queue = Duration::from_millis(crate::ops::DEFAULT_WAIT_PLUS_RUN_MS)
+        .saturating_sub(spent)
+        .saturating_sub(run)
+        .max(Duration::from_millis(crate::ops::MIN_CALL_TIMEOUT_MS));
+    (
+        queue.as_millis() as u64,
+        run + DAEMON_GRACE + WAIT_MARGIN + queue,
+    )
 }
 
 /// How long to wait for a freshly started daemon to hold the lock and make
@@ -1130,15 +1175,25 @@ fn result_wait(
     call_timeout: Option<Duration>,
     queue_wait: QueueWait,
 ) -> Duration {
-    let run = match (mode, call_timeout) {
-        (_, Some(t)) => t,
-        (Mode::Locked | Mode::Unlocked(_), None) => match lock_timeout {
-            Some(t) => t,
-            None => return FALLBACK_WAIT,
-        },
-        (Mode::Legacy, None) => crate::config::request_timeout_from_env(),
+    let Some(run) = run_budget(mode, lock_timeout, call_timeout) else {
+        return FALLBACK_WAIT;
     };
     run + DAEMON_GRACE + WAIT_MARGIN + queue_wait.for_run(run)
+}
+
+/// The run budget a job will have: its own, else the daemon's recorded
+/// timeout, else this process's environment for a legacy daemon. `None` when
+/// a locked daemon recorded no timeout.
+fn run_budget(
+    mode: Mode,
+    lock_timeout: Option<Duration>,
+    call_timeout: Option<Duration>,
+) -> Option<Duration> {
+    match (mode, call_timeout) {
+        (_, Some(t)) => Some(t),
+        (Mode::Locked | Mode::Unlocked(_), None) => lock_timeout,
+        (Mode::Legacy, None) => Some(crate::config::request_timeout_from_env()),
+    }
 }
 
 /// Sends one job text to the daemon that serves `dir` (`mode` says how to
@@ -1153,16 +1208,15 @@ fn serve(
     shot_dim: Option<u32>,
     call_timeout: Option<Duration>,
     queue_wait: QueueWait,
+    emit: &mut dyn FnMut(&[u8]),
 ) -> (Vec<u8>, i32) {
     // The wait follows the per-call run budget when the job has one, else the
     // timeout the daemon recorded, not this process's environment (an
     // autostart service can carry a different value).
-    let wait = result_wait(
-        mode,
-        crate::secure_fs::read_lock_request_timeout(dir),
-        call_timeout,
-        queue_wait,
-    );
+    let lock_timeout = crate::secure_fs::read_lock_request_timeout(dir);
+    let wait = result_wait(mode, lock_timeout, call_timeout, queue_wait);
+    let shot_run = run_budget(mode, lock_timeout, call_timeout)
+        .unwrap_or_else(crate::config::request_timeout_from_env);
     // An unlocked daemon is watched by pid and by its port. The pid alone can
     // be reused. The port connect is cached for `PORT_CHECK_EVERY`.
     let port = crate::config::port_from_env();
@@ -1192,6 +1246,11 @@ fn serve(
         wait,
         &mut alive,
         claim_grace,
+        emit,
+        &|spent| {
+            let (queue_ms, wait) = shot_plan(spent, shot_run);
+            (Some(queue_ms), wait)
+        },
     )
 }
 
@@ -1296,6 +1355,7 @@ pub fn run(
         Ok(m) => m,
         Err(e) => return exit_with_bridge_error(&e),
     };
+    let mut stdout = std::io::stdout().lock();
     let (out, code) = serve(
         &dir,
         mode,
@@ -1305,8 +1365,11 @@ pub fn run(
         shot_dim,
         call_timeout,
         queue_wait,
+        &mut |line| {
+            let _ = stdout.write_all(line);
+            let _ = stdout.flush();
+        },
     );
-    let mut stdout = std::io::stdout().lock();
     let _ = stdout.write_all(&out);
     let _ = stdout.flush();
     code
@@ -1365,6 +1428,7 @@ fn run_guide(dir_arg: Option<&str>) -> i32 {
         None,
         None,
         QueueWait::None,
+        &mut |_| {},
     );
     let listed = parse_files(&out);
     let dir_text = dir.display().to_string();
@@ -2234,6 +2298,86 @@ mod tests {
     }
 
     #[test]
+    fn shot_writes_line_1_before_the_screenshot_job_starts_and_passes_the_flags_on() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = bridge(tmp.path());
+        let inbox = dir.join("inbox");
+        let outbox = dir.join("outbox");
+        // The fake daemon records whether line 1 was already emitted when the
+        // screenshot job reached the inbox.
+        let emitted = std::sync::Arc::new(std::sync::Mutex::new(Vec::<u8>::new()));
+        let seen = emitted.clone();
+        let fake = std::thread::spawn(move || {
+            let mut jobs = Vec::new();
+            let mut at_shot = Vec::new();
+            for reply in [
+                "{\"ok\":true,\"result\":\"1:2\"}",
+                "{\"ok\":true,\"path\":\"/o/1.png\"}",
+            ] {
+                loop {
+                    let hit = std::fs::read_dir(&inbox)
+                        .unwrap()
+                        .flatten()
+                        .find(|e| e.file_name().to_string_lossy().ends_with(".json"));
+                    if let Some(e) = hit {
+                        let name = e.file_name().to_string_lossy().into_owned();
+                        let id = name.strip_suffix(".json").unwrap().to_owned();
+                        let bytes = std::fs::read(e.path()).unwrap();
+                        std::fs::remove_file(e.path()).unwrap();
+                        jobs.push(serde_json::from_slice::<Value>(&bytes).unwrap());
+                        if jobs.len() == 2 {
+                            at_shot = seen.lock().unwrap().clone();
+                        }
+                        std::fs::write(outbox.join(format!("{id}.json")), reply).unwrap();
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+            }
+            (jobs, at_shot)
+        });
+        let flags = JobFlags {
+            client: Some("builder"),
+            timeout_ms: Some(20_000),
+            ..Default::default()
+        };
+        let sink = emitted.clone();
+        let (rest, c) = execute_with(
+            &dir,
+            "return '1:2';",
+            &flags,
+            true,
+            None,
+            WAIT,
+            &mut || true,
+            None,
+            &mut |b| sink.lock().unwrap().extend_from_slice(b),
+            &|_| {
+                let (q, w) = shot_plan(Duration::from_secs(50), Duration::from_secs(20));
+                (Some(q), w)
+            },
+        );
+        let (jobs, at_shot) = fake.join().unwrap();
+        assert_eq!(c, 0);
+        assert_eq!(at_shot, b"{\"ok\":true,\"result\":\"1:2\"}\n");
+        assert_eq!(rest, b"{\"ok\":true,\"path\":\"/o/1.png\"}\n");
+        assert_eq!(jobs[1]["client"], json!("builder"));
+        assert_eq!(jobs[1]["timeoutMs"], json!(20_000));
+        assert_eq!(jobs[1]["maxWaitMs"], json!(25_000));
+    }
+
+    #[test]
+    fn the_screenshot_queue_wait_is_what_is_left_of_the_95_s_total() {
+        let s = Duration::from_secs;
+        // Nothing spent, 30 s run: 65 s queue, 101 s CLI wait.
+        assert_eq!(shot_plan(s(0), s(30)), (65_000, s(101)));
+        // 50 s spent, 30 s run: 15 s queue; wait plus run stays under 95 s.
+        assert_eq!(shot_plan(s(50), s(30)), (15_000, s(51)));
+        // Past the total: the floor is 1 s.
+        assert_eq!(shot_plan(s(100), s(30)), (1_000, s(37)));
+    }
+
+    #[test]
     fn shot_with_a_size_sends_it_as_max_dim() {
         let tmp = tempfile::tempdir().unwrap();
         let dir = bridge(tmp.path());
@@ -2253,6 +2397,8 @@ mod tests {
             WAIT,
             &mut || true,
             None,
+            &mut |_| {},
+            &|_| (None, WAIT),
         );
         let got = fake.join().unwrap();
         assert_eq!(c, 0);

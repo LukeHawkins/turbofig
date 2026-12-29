@@ -93,6 +93,11 @@ pub(crate) struct SelectionParams {
         description = "Child traversal depth (0 = top-level only, max 5). Omit for the default compact shape"
     )]
     pub(crate) depth: Option<u32>,
+    /// Bridge and `POST /job` only: the queue wait for the file's slot, in
+    /// ms. Not in the tool schema.
+    #[serde(rename = "maxWaitMs", default, skip_serializing_if = "Option::is_none")]
+    #[schemars(skip)]
+    pub(crate) max_wait_ms: Option<u64>,
 }
 
 /// Parameters for the turbofig_execute tool.
@@ -144,6 +149,11 @@ pub(crate) struct ScreenshotParams {
     #[serde(rename = "timeoutMs", default, skip_serializing_if = "Option::is_none")]
     #[schemars(description = "run budget ms, 1000-600000; default 30000")]
     pub(crate) timeout_ms: Option<u64>,
+    /// Bridge and `POST /job` only: the queue wait for the file's slot, in
+    /// ms. Not in the tool schema.
+    #[serde(rename = "maxWaitMs", default, skip_serializing_if = "Option::is_none")]
+    #[schemars(skip)]
+    pub(crate) max_wait_ms: Option<u64>,
     /// Bridge and `POST /job` only: the caller's role, for the job log.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(skip)]
@@ -246,6 +256,7 @@ impl TurbofigHandler {
             file_key,
             fields,
             depth,
+            max_wait_ms,
         }): Parameters<SelectionParams>,
         Extension(parts): Extension<http::request::Parts>,
     ) -> Result<CallToolResult, McpError> {
@@ -255,6 +266,7 @@ impl TurbofigHandler {
         let ctx = CallCtx {
             session_id,
             client: client.as_deref(),
+            max_wait: max_wait_ms.map(Duration::from_millis),
             ..Default::default()
         };
         let value = run_get_selection(
@@ -283,6 +295,7 @@ impl TurbofigHandler {
             max_dim,
             full_res,
             timeout_ms,
+            max_wait_ms,
             ..
         }): Parameters<ScreenshotParams>,
         Extension(parts): Extension<http::request::Parts>,
@@ -294,7 +307,7 @@ impl TurbofigHandler {
             session_id,
             client: client.as_deref(),
             timeout: timeout_ms.map(Duration::from_millis),
-            ..Default::default()
+            max_wait: max_wait_ms.map(Duration::from_millis),
         };
         let value = run_screenshot(
             &self.state,
