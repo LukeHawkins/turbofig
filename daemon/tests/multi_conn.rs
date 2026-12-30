@@ -364,9 +364,9 @@ async fn test_timeout_isolation_two_connections() {
         },
     );
 
-    // fk1 must time out. A silent plugin never sends STARTED either, so the
-    // daemon reports it as "did not start, safe to retry" (code
-    // "not_started"), not the old "requestId N; timed out" wording.
+    // fk1 must time out. A silent plugin never sends STARTED, but the job was
+    // sent, so it counts as started (DECISIONS #61): code "started_unknown"
+    // with a requestId, not "not_started".
     assert_eq!(
         result_fk1["ok"],
         serde_json::json!(false),
@@ -374,8 +374,12 @@ async fn test_timeout_isolation_two_connections() {
     );
     assert_eq!(
         result_fk1["code"],
-        serde_json::json!("not_started"),
-        "fk1 must report not_started: no STARTED frame ever arrived, got: {result_fk1}"
+        serde_json::json!("started_unknown"),
+        "fk1 must report started_unknown: the job was sent, got: {result_fk1}"
+    );
+    assert!(
+        result_fk1["requestId"].is_u64(),
+        "fk1 must carry a requestId, got: {result_fk1}"
     );
 
     // fk2 must succeed despite the concurrent fk1 timeout.
