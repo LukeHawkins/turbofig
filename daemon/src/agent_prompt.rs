@@ -273,6 +273,11 @@ mod tests {
         assert!(mcp.contains("requestId") && mcp.contains("never resend a write"));
         assert!(mcp.contains("unknown: query nodes, redo only missing"));
         assert!(md.contains("unknown: query nodes, redo only missing"));
+        // Every guide names the jobs that are reads.
+        let read = "a read (screenshot, get_selection) may be resent";
+        assert!(mcp.contains(read), "the MCP prompt lacks the read names");
+        assert!(md.contains(read), "guide.md lacks the read names");
+        assert!(g.contains("a read (screenshot, get_selection)"));
     }
 
     #[test]
