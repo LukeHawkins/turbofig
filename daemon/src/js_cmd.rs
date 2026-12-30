@@ -162,7 +162,7 @@ fn job_timeout(job: &Value) -> Option<Duration> {
 const DAEMON_GRACE: Duration = Duration::from_millis(1_000);
 
 /// The latest the `--shot` screenshot may be due, counted from the start of
-/// the command: under the 120 s an agent's shell tool allows one command. A
+/// `execute_with` (daemon start-up and the stdin read are not counted): under the 120 s an agent's shell tool allows one command. A
 /// screenshot that cannot end by then is skipped (`shot_failed`, `no_time`).
 const SHOT_DEADLINE: Duration = Duration::from_secs(110);
 

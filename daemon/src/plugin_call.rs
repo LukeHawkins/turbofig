@@ -11,7 +11,7 @@ use serde_json::Value;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::Duration;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot};
 
 /// Outcome of a plugin round trip.
 pub(crate) enum CallOutcome {
@@ -161,6 +161,15 @@ impl Drop for PendingGuard {
     }
 }
 
+/// The outcome when `mark_sent` found the entry gone. A reply already in `rx`
+/// is the plugin's answer to a job that ran. With none, the connection closed.
+fn outcome_when_mark_sent_failed(rx: &mut oneshot::Receiver<Value>) -> CallOutcome {
+    match rx.try_recv() {
+        Ok(reply) => CallOutcome::Reply(reply),
+        Err(_) => CallOutcome::Disconnected(false),
+    }
+}
+
 /// Register a pending request for `conn_id`, send `request` (with
 /// `"requestId"` inserted) over `tx`, then wait up to `wait` for the
 /// plugin's reply.
@@ -182,7 +191,7 @@ pub(crate) async fn call_plugin(
             .and_then(Value::as_u64)
             .map_or(Duration::ZERO, Duration::from_millis)
     });
-    let Some((id, rx, started)) = state.register_pending_kind(conn_id, hold_max) else {
+    let Some((id, mut rx, started)) = state.register_pending_kind(conn_id, hold_max) else {
         return (0, CallOutcome::NotConnected);
     };
     if let Some(obj) = request.as_object_mut() {
@@ -204,12 +213,13 @@ pub(crate) async fn call_plugin(
     // a STARTED frame ever arrives (DECISIONS #61). A plugin that blocks its
     // main thread cannot post STARTED before the job ends, yet the job runs.
     // Only the plugin's own `not_started` reply proves a job did not run.
-    // The mark is set under the lane lock. If the connection closed between
-    // the send and now, the entry is gone and its removal set no hold: report
-    // a disconnect that did not start, with no hold and no late-result entry.
+    // The mark is set under the lane lock. If it fails, either the connection
+    // closed between the send and now (no hold, no late-result entry), or the
+    // plugin already replied and `resolve` took the entry. A waiting reply
+    // wins: the job ran, so the caller must see its outcome.
     if hold_max.is_some() && !state.mark_sent(id, conn_id) {
         guard.active = false;
-        return (id, CallOutcome::Disconnected(false));
+        return (id, outcome_when_mark_sent_failed(&mut rx));
     }
 
     let outcome = match tokio::time::timeout(wait, rx).await {
@@ -246,6 +256,35 @@ mod tests {
             }
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
+    }
+
+    #[tokio::test]
+    async fn a_reply_resolved_before_mark_sent_reaches_the_caller() {
+        // Drives the state directly: the plugin replies after the send and
+        // before `mark_sent` runs, so `resolve` takes the entry first.
+        let state = Arc::new(AppState::with_timeout(Duration::from_millis(100)));
+        let (tx, _out) = mpsc::unbounded_channel::<String>();
+        let conn = state.add_connection(tx);
+        state.set_connection_info(conn, "fk".to_owned(), "File".to_owned());
+        let (id, mut rx, _started) = state
+            .register_pending_kind(conn, Some(Duration::from_secs(30)))
+            .expect("live");
+        state.resolve(id, conn, json!({"ok": true, "result": 7}));
+        assert!(!state.mark_sent(id, conn), "the entry is gone");
+        match outcome_when_mark_sent_failed(&mut rx) {
+            CallOutcome::Reply(v) => assert_eq!(v["result"], json!(7)),
+            _ => panic!("the waiting reply must reach the caller"),
+        }
+        // A closed connection with no reply is still a disconnect.
+        let (id2, mut rx2, _s2) = state
+            .register_pending_kind(conn, Some(Duration::from_secs(30)))
+            .expect("live");
+        state.remove_connection(conn);
+        assert!(!state.mark_sent(id2, conn));
+        assert!(matches!(
+            outcome_when_mark_sent_failed(&mut rx2),
+            CallOutcome::Disconnected(false)
+        ));
     }
 
     #[tokio::test]
