@@ -65,6 +65,11 @@ Releases are listed below, newest first. Unreleased changes go under [Unreleased
 
 ### Fixed
 
+- A write job that blocks the Figma main thread past its run budget now gets
+  `started_unknown` with `requestId` and a write hold, not `not_started`. The
+  job ran, so a retry made a duplicate. A write job that was sent counts as
+  started even when no `STARTED` frame arrived. `not_started` now means the job
+  was never sent, or the plugin said it did not run it.
 - `turbofig js --shot` prints line 1 before the screenshot job starts, so a
   shell timeout during the screenshot never hides a result. The screenshot job
   takes the rest of the 95 s total as its queue wait, and carries `client` and

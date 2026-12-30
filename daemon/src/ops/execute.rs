@@ -531,6 +531,48 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn a_sent_write_with_no_started_frame_is_started_unknown_and_holds_the_lane() {
+        // A plugin that blocks its main thread inside the job cannot post
+        // `STARTED` before the job ends, yet the job runs. A job that was sent
+        // and has no `STARTED` and no `RESULT` by its deadline is
+        // `started_unknown`, never "safe to retry" (DECISIONS #61).
+        let state = Arc::new(AppState::with_timeout(Duration::from_millis(200)));
+        let (conn, mut rx) = plugin_on(&state, "fk1");
+        let first = spawn_exec(&state, "c1", "block");
+        let sent = rx.recv().await.expect("first job sent");
+        assert_eq!(frame_type(&sent), "EXECUTE");
+        let id = request_id(&sent);
+        let second = spawn_exec(&state, "c2", "next");
+        wait_for_queued(&state, conn, 1).await;
+        // The plugin answers the liveness probe but never `STARTED`.
+        let probe = rx.recv().await.expect("a STATUS probe at the budget");
+        assert_eq!(frame_type(&probe), "STATUS");
+        state.resolve(request_id(&probe), conn, json!({"ok": true}));
+
+        let v = first.await.unwrap();
+        assert_eq!(v["code"], json!("started_unknown"), "{v}");
+        assert_eq!(v["requestId"], json!(id), "{v}");
+        assert_eq!(state.late.lookup(id), crate::late::Lookup::Running);
+        // The next write waits for the hold: nothing is sent.
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert!(
+            rx.try_recv().is_err(),
+            "the next write ran beside the old one"
+        );
+
+        // The late result ends the hold and can be looked up by id.
+        state.resolve(id, conn, json!({"ok": true, "result": "late"}));
+        let frame = rx.recv().await.expect("the next write goes out");
+        assert!(frame.contains("\"code\":\"next\""), "{frame}");
+        assert_eq!(
+            state.late.lookup(id),
+            crate::late::Lookup::Done(json!({"ok": true, "result": "late"}))
+        );
+        state.resolve(request_id(&frame), conn, json!({"ok": true}));
+        assert_eq!(second.await.unwrap(), json!({"ok": true}));
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn queued_jobs_fail_as_disconnected_when_no_window_returns() {
         let state = Arc::new(AppState::with_timeout(Duration::from_secs(5)));
         let (conn1, mut rx1) = plugin_on(&state, "fk1");

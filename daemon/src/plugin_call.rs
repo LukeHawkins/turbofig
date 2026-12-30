@@ -17,9 +17,9 @@ use tokio::sync::mpsc;
 pub(crate) enum CallOutcome {
     /// The plugin replied before the timeout.
     Reply(Value),
-    /// The plugin's connection closed before it replied. Carries whether a
-    /// STARTED frame for this request had already arrived, so the caller can
-    /// tell "did not start, safe to retry" from "started, may have run".
+    /// The plugin's connection closed before it replied. Carries whether the
+    /// job may have run: a STARTED frame arrived, or it is a write job that
+    /// was sent. A read with no STARTED is safe to retry.
     Disconnected(bool),
     /// No reply arrived within the allotted wait. Carries the same started
     /// flag as `Disconnected`, for the same reason.
@@ -199,6 +199,13 @@ pub(crate) async fn call_plugin(
     if tx.send(request.to_string()).is_err() {
         // guard drops here and cancels the just-registered pending entry.
         return (id, CallOutcome::NotConnected);
+    }
+    // A write job that was sent counts as started from now on, whether or not
+    // a STARTED frame ever arrives (DECISIONS #61). A plugin that blocks its
+    // main thread cannot post STARTED before the job ends, yet the job runs.
+    // Only the plugin's own `not_started` reply proves a job did not run.
+    if hold_max.is_some() {
+        started.store(true, Ordering::SeqCst);
     }
 
     let outcome = match tokio::time::timeout(wait, rx).await {
