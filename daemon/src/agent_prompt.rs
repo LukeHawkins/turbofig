@@ -244,6 +244,15 @@ mod tests {
             g.contains("own file/page"),
             "guide lacks the one-file-per-group rule"
         );
+        assert!(
+            g.contains("unknown: query nodes, redo only missing") && g.contains(".outbox"),
+            "guide lacks the unknown and outbox steps"
+        );
+        assert_eq!(
+            g.matches("small maxDim").count(),
+            1,
+            "the maxDim advice must appear once"
+        );
         let unknown = render_guide("0.2.0", BIN, "", "/tmp/bridge", Err("daemon is old"));
         assert!(unknown.contains("unknown \u{2192} run a status job"));
         let md = render_guide_md("0.2.0", "/tmp/bridge");
@@ -262,6 +271,8 @@ mod tests {
         assert!(include_str!("../../prompts/agent-prompt-mcp.txt").contains("draining"));
         let mcp = include_str!("../../prompts/agent-prompt-mcp.txt");
         assert!(mcp.contains("requestId") && mcp.contains("never resend a write"));
+        assert!(mcp.contains("unknown: query nodes, redo only missing"));
+        assert!(md.contains("unknown: query nodes, redo only missing"));
     }
 
     #[test]

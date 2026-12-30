@@ -14,7 +14,7 @@ Releases are listed below, newest first. Unreleased changes go under [Unreleased
 - A per-job log. The daemon writes one JSON line per finished plugin job to
   `~/.turbofig/jobs.log` (mode 0600, rotated at 10 MiB to `jobs.log.1`): the
   queue time, the run time, the result code and the byte counts. It holds no
-  code and no file names. A job never waits for it. `TURBOFIG_JOB_LOG=0` turns
+  code and no file names. It does store the `fileKey` and the client label. A job never waits for it. `TURBOFIG_JOB_LOG=0` turns
   it off.
 - A per-call run budget. `execute` and `screenshot` take an optional `timeoutMs`
   (1000 to 600000, default 30000) on MCP, `POST /job` and the file bridge.
@@ -60,7 +60,9 @@ Releases are listed below, newest first. Unreleased changes go under [Unreleased
 - `turbofig js --shot` prints line 1 before the screenshot job starts. When
   the time spent plus the screenshot's run budget passes 110 s, line 2 is
   `shot_failed` with reason `no_time` and no screenshot is sent. The total
-  wait of `turbofig js` stays under the 120 s an agent's shell tool allows.
+  wait of `turbofig js` stays under the 120 s an agent's shell tool allows,
+  with the default queue wait and a run budget up to 90 s.
+  The `--shot` screenshot carries `client` and `timeoutMs` from the execute.
 - The plugin panel has no session line. In MCP mode the status reads
   "Connected to daemon (MCP)" in blue.
 - The HTTP port holds up to 256 connections (was 64), because queued calls

@@ -5,9 +5,9 @@ run: {{TURBOFIG_BIN}} js{{BRIDGE_FLAG}} [--file KEY] [--shot] <<'EOF'
 <async js; figma, tf in scope; return ids not nodes>
 EOF
 --file: if files>1 (ambiguous_target). --client ROLE: set it when agents share a file (fair turns). --timeout SEC: run budget (30, max 600). --max-wait SEC: queue wait (95 minus run budget). --shot[=N]: optional visual check, +screenshot of returned node, N px (800) (line 2 .path)
-share: own file/page per agent group. batch many ops in one job. screenshot: small maxDim, fullRes only if needed
+share: own file/page per agent group. batch many ops in one job
 other ops: stdin {"op":"status|get_selection|screenshot"}
 {{RULES}}
 ok:false → act on .code, any exit:
-not_started→resend (reason lane_stalled→wait 10 s first) | started_unknown→job may still run: stdin {"op":"status","requestId":.requestId} → job running|done(.reply)|unknown; never resend a write (duplicate); a read may be resent | busy→wait retryAfterMs | plugin_disconnected, file_not_connected→ask user open plugin | draining→wait, resend | invalid_job→fix | result_too_large→return less | script_error→partial edits possible, inspect | shot_failed→code ran, no resend | io_error→resend | bridge_error→read .error
+not_started→resend (reason lane_stalled→wait 10 s first) | started_unknown→job may still run, never resend a write (duplicate): .requestId → stdin {"op":"status","requestId":.requestId} → job running|done(.reply)|unknown (unknown: query nodes, redo only missing); .outbox → read it later | a read (screenshot, get_selection) may be resent | busy→wait retryAfterMs | plugin_disconnected, file_not_connected→ask user open plugin | draining→wait, resend | invalid_job→fix | result_too_large→return less | script_error→partial edits possible, inspect | shot_failed→code ran, no resend | io_error→resend | bridge_error→read .error
 exit 2=usage error (stderr). job<=30MiB. never write inbox files

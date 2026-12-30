@@ -6,5 +6,5 @@ share: own file/page per agent group; always set client. batch many ops in one j
 fileKey: if files>1. other ops: status get_selection screenshot (→ .path; optional, 800px, maxDim|fullRes more)
 {{RULES}}
 ok:false → act on .code:
-not_started→resend, new id (reason lane_stalled→wait 10 s first) | started_unknown→job may still run: send {"op":"status","requestId":.requestId} → job running|done(.reply)|unknown; never resend a write (duplicate); a read may be resent | busy→wait retryAfterMs | plugin_disconnected, file_not_connected→ask user open plugin | ambiguous_target→fileKey | draining→wait, resend | invalid_job→fix | io_error→resend | bridge_error→read .error | result_too_large→return less | script_error→partial edits possible, inspect
+not_started→resend, new id (reason lane_stalled→wait 10 s first) | started_unknown→job may still run: send {"op":"status","requestId":.requestId} → job running|done(.reply)|unknown (unknown: query nodes, redo only missing); never resend a write (duplicate); a read may be resent | busy→wait retryAfterMs | plugin_disconnected, file_not_connected→ask user open plugin | ambiguous_target→fileKey | draining→wait, resend | invalid_job→fix | io_error→resend | bridge_error→read .error | result_too_large→return less | script_error→partial edits possible, inspect
 job<=30MiB
