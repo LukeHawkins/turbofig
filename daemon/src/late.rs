@@ -101,15 +101,33 @@ impl Inner {
         })
     }
 
+    /// The oldest `Running` entry older than `HOLD_CAP`. No lane can still
+    /// be held by it: a hold ends by then. An old 0.2.1 plugin or a lost
+    /// frame never sends `LATE_RESULT`, so such an entry only fills the map.
+    fn oldest_expired_running(&self, now: Instant) -> Option<u64> {
+        self.order.iter().copied().find(|id| {
+            matches!(
+                self.map.get(id),
+                Some(Entry { slot: Slot::Running, at, .. })
+                    if now.saturating_duration_since(*at) >= crate::lane::HOLD_CAP
+            )
+        })
+    }
+
     fn evict_to_fit(&mut self, extra_bytes: usize) {
+        let now = Instant::now();
         while self.map.len() >= MAX_ENTRIES || self.bytes + extra_bytes > MAX_BYTES {
-            // A `Running` entry may still hold a lane: it goes only past the
-            // hard cap.
-            let victim = self.oldest_done_except(None).or_else(|| {
-                (self.map.len() >= HARD_MAX_ENTRIES)
-                    .then(|| self.order.front().copied())
-                    .flatten()
-            });
+            // An expired `Running` entry goes first: it can hold nothing and
+            // must not push out a reply that has arrived. Another `Running`
+            // entry may still hold a lane: it goes only past the hard cap.
+            let victim = self
+                .oldest_expired_running(now)
+                .or_else(|| self.oldest_done_except(None))
+                .or_else(|| {
+                    (self.map.len() >= HARD_MAX_ENTRIES)
+                        .then(|| self.order.front().copied())
+                        .flatten()
+                });
             let Some(victim) = victim else {
                 break;
             };
@@ -331,6 +349,35 @@ mod tests {
         assert!(late.complete(1, "fk", json!({"ok": true, "result": huge})));
         assert_eq!(late.lookup(1), Lookup::Unknown);
         assert_eq!(late.lock().bytes, 0);
+    }
+
+    #[test]
+    fn an_expired_running_entry_goes_before_an_arrived_reply() {
+        let late = LateResults::default();
+        // 64 jobs that never send a late result, all older than HOLD_CAP.
+        for id in 1..=MAX_ENTRIES as u64 {
+            late.expect(id, "fk");
+            late.lock().map.get_mut(&id).unwrap().at =
+                Instant::now() - crate::lane::HOLD_CAP - Duration::from_secs(1);
+        }
+        // Job 1 gets its late result, then a new job arrives.
+        assert!(late.complete(1, "fk", json!({"ok": true})));
+        late.expect(1000, "fk");
+        assert_eq!(late.lookup(1), Lookup::Done(json!({"ok": true})));
+        assert_eq!(late.lookup(2), Lookup::Unknown);
+        assert_eq!(late.lookup(1000), Lookup::Running);
+    }
+
+    #[test]
+    fn a_young_running_entry_is_kept_before_a_reply_goes() {
+        let late = LateResults::default();
+        for id in 1..=MAX_ENTRIES as u64 {
+            late.expect(id, "fk");
+        }
+        assert!(late.complete(1, "fk", json!({"ok": true})));
+        late.expect(1000, "fk");
+        assert_eq!(late.lookup(1), Lookup::Unknown);
+        assert_eq!(late.lookup(2), Lookup::Running);
     }
 
     #[test]
