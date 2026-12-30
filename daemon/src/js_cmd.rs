@@ -161,6 +161,11 @@ fn job_timeout(job: &Value) -> Option<Duration> {
 /// Grace the daemon adds to a run budget before it gives up on an execute.
 const DAEMON_GRACE: Duration = Duration::from_millis(1_000);
 
+/// The latest the `--shot` screenshot may be due, counted from the start of
+/// the command: under the 120 s an agent's shell tool allows one command. A
+/// screenshot that cannot end by then is skipped (`shot_failed`, `no_time`).
+const SHOT_DEADLINE: Duration = Duration::from_secs(110);
+
 /// A 32-hex-char job id from the OS CSPRNG.
 fn new_job_id() -> String {
     let mut bytes = [0u8; 16];
@@ -513,7 +518,8 @@ fn shot_target(first_line: &[u8]) -> Option<Option<String>> {
 /// The one stdout JSON line for every failure of the `--shot` screenshot
 /// (line 2). The code already ran (line 1), so this code never means
 /// "resend". `reason` says why: `not_started`, `started_unknown`,
-/// `no_node_id`, `bridge_error`, or the plugin's own error code. `detail` is
+/// `no_node_id`, `no_time`, `bridge_error`, or the plugin's own error code.
+/// `detail` is
 /// a short cause, when there is one. It never carries the inner "resend" or
 /// "check before resending" wording.
 fn shot_failed_line(reason: &str, detail: Option<&str>) -> String {
@@ -594,7 +600,7 @@ fn execute(
         alive,
         None,
         &mut |b| emitted.extend_from_slice(b),
-        &|_| (None, wait),
+        &|_| Some((None, wait)),
     );
     emitted.extend_from_slice(&rest);
     (emitted, code)
@@ -618,7 +624,7 @@ fn execute_with(
     alive: &mut dyn FnMut() -> bool,
     claim_grace: Option<Duration>,
     emit: &mut dyn FnMut(&[u8]),
-    shot_plan: &dyn Fn(Duration) -> (Option<u64>, Duration),
+    shot_plan: &dyn Fn(Duration) -> Option<(Option<u64>, Duration)>,
 ) -> (Vec<u8>, i32) {
     let started = Instant::now();
     let job = build_job_with(text, flags);
@@ -662,7 +668,13 @@ fn execute_with(
             if let Some(dim) = shot_dim {
                 shot_job["maxDim"] = json!(dim);
             }
-            let (queue_ms, shot_wait) = shot_plan(started.elapsed());
+            let Some((queue_ms, shot_wait)) = shot_plan(started.elapsed()) else {
+                // Line 1 used so much of the total that the screenshot would
+                // pass the agent shell's limit and lose line 2.
+                let mut b = shot_failed_line("no_time", None).into_bytes();
+                b.push(b'\n');
+                return (b, 0);
+            };
             if let Some(ms) = queue_ms {
                 shot_job["maxWaitMs"] = json!(ms);
             }
@@ -680,16 +692,21 @@ fn execute_with(
 /// The screenshot job of `--shot` shares the 95 s total with line 1: its
 /// queue wait is what is left of the total after the time spent and its own
 /// run budget `run` (at least 1 s). The CLI wait adds the same grace and
-/// margin as `result_wait`, so the daemon answers first.
-fn shot_plan(spent: Duration, run: Duration) -> (u64, Duration) {
+/// margin as `result_wait`, so the daemon answers first. `None` when the time
+/// spent plus `run` passes `SHOT_DEADLINE`: the screenshot would outlast the
+/// agent shell's 120 s limit and the kill would lose line 2.
+fn shot_plan(spent: Duration, run: Duration) -> Option<(u64, Duration)> {
+    if spent + run > SHOT_DEADLINE {
+        return None;
+    }
     let queue = Duration::from_millis(crate::ops::DEFAULT_WAIT_PLUS_RUN_MS)
         .saturating_sub(spent)
         .saturating_sub(run)
         .max(Duration::from_millis(crate::ops::MIN_CALL_TIMEOUT_MS));
-    (
+    Some((
         queue.as_millis() as u64,
         run + DAEMON_GRACE + WAIT_MARGIN + queue,
-    )
+    ))
 }
 
 /// How long to wait for a freshly started daemon to hold the lock and make
@@ -1247,10 +1264,7 @@ fn serve(
         &mut alive,
         claim_grace,
         emit,
-        &|spent| {
-            let (queue_ms, wait) = shot_plan(spent, shot_run);
-            (Some(queue_ms), wait)
-        },
+        &|spent| shot_plan(spent, shot_run).map(|(queue_ms, wait)| (Some(queue_ms), wait)),
     )
 }
 
@@ -2353,8 +2367,8 @@ mod tests {
             None,
             &mut |b| sink.lock().unwrap().extend_from_slice(b),
             &|_| {
-                let (q, w) = shot_plan(Duration::from_secs(50), Duration::from_secs(20));
-                (Some(q), w)
+                let (q, w) = shot_plan(Duration::from_secs(50), Duration::from_secs(20)).unwrap();
+                Some((Some(q), w))
             },
         );
         let (jobs, at_shot) = fake.join().unwrap();
@@ -2370,11 +2384,43 @@ mod tests {
     fn the_screenshot_queue_wait_is_what_is_left_of_the_95_s_total() {
         let s = Duration::from_secs;
         // Nothing spent, 30 s run: 65 s queue, 101 s CLI wait.
-        assert_eq!(shot_plan(s(0), s(30)), (65_000, s(101)));
+        assert_eq!(shot_plan(s(0), s(30)), Some((65_000, s(101))));
         // 50 s spent, 30 s run: 15 s queue; wait plus run stays under 95 s.
-        assert_eq!(shot_plan(s(50), s(30)), (15_000, s(51)));
-        // Past the total: the floor is 1 s.
-        assert_eq!(shot_plan(s(100), s(30)), (1_000, s(37)));
+        assert_eq!(shot_plan(s(50), s(30)), Some((15_000, s(51))));
+        // Past the total but inside the deadline: the floor is 1 s.
+        assert_eq!(shot_plan(s(80), s(30)), Some((1_000, s(37))));
+    }
+
+    #[test]
+    fn the_screenshot_is_skipped_when_it_would_pass_the_shell_limit() {
+        let s = Duration::from_secs;
+        assert!(shot_plan(s(80), s(30)).is_some());
+        assert_eq!(shot_plan(s(81), s(30)), None);
+        assert_eq!(shot_plan(s(96), s(30)), None);
+    }
+
+    #[test]
+    fn a_late_line_1_makes_line_2_shot_failed_no_time_and_sends_no_screenshot_job() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = bridge(tmp.path());
+        let fake = fake_daemon(&dir, vec!["{\"ok\":true,\"result\":\"1:2\"}".into()]);
+        let (rest, c) = execute_with(
+            &dir,
+            "return '1:2';",
+            &JobFlags::default(),
+            true,
+            None,
+            WAIT,
+            &mut || true,
+            None,
+            &mut |_| {},
+            &|_| shot_plan(Duration::from_secs(96), Duration::from_secs(30)).map(|_| (None, WAIT)),
+        );
+        assert_eq!(fake.join().unwrap().len(), 1, "no screenshot job went out");
+        assert_eq!(c, 0);
+        let v: Value = serde_json::from_slice(&rest).unwrap();
+        assert_eq!(v["code"], json!("shot_failed"));
+        assert_eq!(v["reason"], json!("no_time"));
     }
 
     #[test]
@@ -2398,7 +2444,7 @@ mod tests {
             &mut || true,
             None,
             &mut |_| {},
-            &|_| (None, WAIT),
+            &|_| Some((None, WAIT)),
         );
         let got = fake.join().unwrap();
         assert_eq!(c, 0);

@@ -98,6 +98,10 @@ Releases are listed below, newest first. Unreleased changes go under [Unreleased
   that did not start.
 - A UI reconnect no longer sets a write hold for a write job that was
   registered but not yet sent. Only a sent job holds the file's write slot.
+- `turbofig js --shot` no longer runs a screenshot that would pass the 120 s
+  shell limit. When line 1 took so long that the time spent plus the
+  screenshot's run budget passes 110 s, line 2 is `shot_failed` with reason
+  `no_time` and no screenshot job is sent.
 - The agent guide and `turbofig js --help` gave 60 s as the `--max-wait`
   default. The default is 95 s minus the run budget (65 s with the default
   budget).
