@@ -558,3 +558,21 @@ export function trackActiveJobs(
 export function buildOpenUrlMessage(url: string): { type: "OPEN_URL"; url: string } {
   return { type: "OPEN_URL", url };
 }
+
+const CONN_LABELS: Record<string, string> = {
+  connected: "Connected to daemon",
+  offline: NOT_RUNNING_LABEL,
+  connecting: "Connecting...",
+  reconnecting: "Reconnecting...",
+};
+
+/** Status label for a state. A connected link in MCP mode adds " (MCP)". */
+export function connLabel(state: string, mode: ConnectionMode | null): string {
+  const base = CONN_LABELS[state] ?? state;
+  return state === "connected" && mode === "mcp" ? `${base} (MCP)` : base;
+}
+
+/** Status class for a state. A connected link in MCP mode adds "mcp" for the blue colour. */
+export function connClass(state: string, mode: ConnectionMode | null): string {
+  return state === "connected" && mode === "mcp" ? `${state} mcp` : state;
+}

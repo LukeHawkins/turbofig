@@ -11,6 +11,8 @@ import {
   appendLog,
   buildOpenUrlMessage,
   buildSocketUrl,
+  connClass,
+  connLabel,
   connStateFromEvent,
   daemonMessageAction,
   decideFrame,
@@ -25,7 +27,6 @@ import {
   mainMessageAction,
   modeAfterDaemonFrame,
   NO_TOKEN_LABEL,
-  NOT_RUNNING_LABEL,
   parseConnectionMode,
   parsePort,
   parseShowLog,
@@ -156,13 +157,6 @@ let activityLog: string[] = [];
 /** True once the first PORT (the reply to READY) has arrived and connect() has run. */
 let hasConnectedOnce = false;
 
-const CONN_LABELS: Record<string, string> = {
-  connected: "Connected to daemon",
-  offline: NOT_RUNNING_LABEL,
-  connecting: "Connecting...",
-  reconnecting: "Reconnecting...",
-};
-
 const activityEl = document.getElementById("activity");
 let fadeTimer: ReturnType<typeof setTimeout> | undefined;
 
@@ -231,8 +225,8 @@ function showConnectionMode(): void {
     lastConnState === "connected" &&
     connStatusEl.className.startsWith("connected")
   ) {
-    connStatusEl.textContent = connLabel("connected");
-    connStatusEl.className = connClass("connected");
+    connStatusEl.textContent = connLabel("connected", connectionMode);
+    connStatusEl.className = connClass("connected", connectionMode);
   }
   for (const el of modeSegEls) {
     const on = el.dataset.mode === connectionMode;
@@ -336,17 +330,6 @@ async function maybeCheckForUpdate(): Promise<void> {
   }
 }
 
-/** Status label for a state. A connected link in MCP mode adds " (MCP)". */
-function connLabel(state: string): string {
-  const base = CONN_LABELS[state] ?? state;
-  return state === "connected" && connectionMode === "mcp" ? `${base} (MCP)` : base;
-}
-
-/** Status class for a state. A connected link in MCP mode adds "mcp" for the blue colour. */
-function connClass(state: string): string {
-  return state === "connected" && connectionMode === "mcp" ? `${state} mcp` : state;
-}
-
 /** Updates the connection status element from a WS lifecycle event. */
 /** Handshake health across reconnects (sticky status text). */
 let linkHealth: LinkHealth = INITIAL_LINK_HEALTH;
@@ -357,8 +340,8 @@ function setConnStatus(event: "open" | "close" | "error" | "attempt"): void {
   lastConnState = state;
   if (connStatusEl) {
     const override = event === "open" ? null : statusOverride(linkHealth);
-    connStatusEl.textContent = override ?? connLabel(state);
-    connStatusEl.className = connClass(state);
+    connStatusEl.textContent = override ?? connLabel(state, connectionMode);
+    connStatusEl.className = connClass(state, connectionMode);
   }
   refreshReload();
 }

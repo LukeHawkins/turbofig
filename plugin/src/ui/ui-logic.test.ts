@@ -7,6 +7,8 @@ import {
   ADV_HEIGHT_LOG,
   appendLog,
   buildSocketUrl,
+  connClass,
+  connLabel,
   connStateFromEvent,
   DAEMON_OLD_LABEL,
   daemonMessageAction,
@@ -863,5 +865,25 @@ describe("show log setting", () => {
 
   test("mainMessageAction routes SHOW_LOG", () => {
     expect(mainMessageAction("SHOW_LOG")).toBe("showlog");
+  });
+});
+
+describe("connLabel and connClass", () => {
+  test("File bridge keeps the plain label and class", () => {
+    expect(connLabel("connected", "file")).toBe("Connected to daemon");
+    expect(connClass("connected", "file")).toBe("connected");
+    expect(connLabel("connected", null)).toBe("Connected to daemon");
+    expect(connClass("connected", null)).toBe("connected");
+  });
+
+  test("MCP adds the (MCP) label and the mcp class when connected", () => {
+    expect(connLabel("connected", "mcp")).toBe("Connected to daemon (MCP)");
+    expect(connClass("connected", "mcp")).toBe("connected mcp");
+  });
+
+  test("other states ignore the mode", () => {
+    expect(connLabel("reconnecting", "mcp")).toBe("Reconnecting...");
+    expect(connClass("offline", "mcp")).toBe("offline");
+    expect(connLabel("odd", "mcp")).toBe("odd");
   });
 });
