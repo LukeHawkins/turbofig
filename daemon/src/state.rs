@@ -1107,10 +1107,12 @@ impl AppState {
     }
 
     /// Marks the pending write `id` on `conn_id` as sent, under the lane
-    /// lock. True when the entry is still there. False when it is gone: the
-    /// connection closed between the send and this call, and the removal
-    /// already answered or dropped the entry without a hold. The caller then
-    /// reports `Disconnected(false)`. The registry lock stays held, as in
+    /// lock. True when the entry is still there. False when it is gone, for
+    /// one of 2 reasons. The plugin replied first and `resolve` took the
+    /// entry: the caller returns that reply. Or the connection closed between
+    /// the send and this call: the removal dropped the entry without a hold,
+    /// and the caller reports `Disconnected(true)` (`started_unknown`) and
+    /// calls `hold_sent_after_close`. The registry lock stays held, as in
     /// `cancel_pending`, so the entry cannot move lanes in between.
     pub(crate) fn mark_sent(&self, id: u64, conn_id: u64) -> bool {
         let connections = self.connections.lock().unwrap_or_else(|e| e.into_inner());
@@ -1124,6 +1126,18 @@ impl AppState {
                 true
             }
             _ => false,
+        }
+    }
+
+    /// A write `id` was sent, and its connection closed before `mark_sent`
+    /// ran, so the removal set no hold. The plugin may have the job. While
+    /// the file's lane is still open (the reconnect grace keeps it), expect
+    /// the late result and hold the write slot, as for a UI reconnect. A
+    /// closed lane needs no hold: no plugin can take a next write on it.
+    pub(crate) fn hold_sent_after_close(&self, cell: &Arc<LaneCell>, id: u64, max: Duration) {
+        let mut lane = cell.lock();
+        if !lane.closed {
+            self.note_unknown(cell, &mut lane, id, max);
         }
     }
 

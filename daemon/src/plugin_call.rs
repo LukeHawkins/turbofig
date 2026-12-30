@@ -162,11 +162,25 @@ impl Drop for PendingGuard {
 }
 
 /// The outcome when `mark_sent` found the entry gone. A reply already in `rx`
-/// is the plugin's answer to a job that ran. With none, the connection closed.
-fn outcome_when_mark_sent_failed(rx: &mut oneshot::Receiver<Value>) -> CallOutcome {
+/// is the plugin's answer to a job that ran. With none, the connection closed
+/// after the frame was sent, so the plugin may have the job: the caller gets
+/// `Disconnected(true)` (`started_unknown`). While the file's lane is still
+/// open (the reconnect grace), the write hold is set as for a UI reconnect.
+fn outcome_when_mark_sent_failed(
+    state: &AppState,
+    lane: Option<&Arc<crate::lane::LaneCell>>,
+    id: u64,
+    max: Duration,
+    rx: &mut oneshot::Receiver<Value>,
+) -> CallOutcome {
     match rx.try_recv() {
         Ok(reply) => CallOutcome::Reply(reply),
-        Err(_) => CallOutcome::Disconnected(false),
+        Err(_) => {
+            if let Some(cell) = lane {
+                state.hold_sent_after_close(cell, id, max);
+            }
+            CallOutcome::Disconnected(true)
+        }
     }
 }
 
@@ -180,8 +194,22 @@ pub(crate) async fn call_plugin(
     state: &Arc<AppState>,
     conn_id: u64,
     tx: &mpsc::UnboundedSender<String>,
+    request: Value,
+    wait: Duration,
+) -> (u64, CallOutcome) {
+    call_plugin_with(state, conn_id, tx, request, wait, |_| {}).await
+}
+
+/// `call_plugin` with a hook that runs between the send and `mark_sent`, with
+/// the request id. Tests use it to put a reply or a disconnect into that gap,
+/// which no real caller can hit on demand. `call_plugin` passes a no-op.
+async fn call_plugin_with(
+    state: &Arc<AppState>,
+    conn_id: u64,
+    tx: &mpsc::UnboundedSender<String>,
     mut request: Value,
     wait: Duration,
+    after_send: impl FnOnce(u64),
 ) -> (u64, CallOutcome) {
     // A write job (`EXECUTE`) may hold the file's write slot after a
     // `started_unknown`, for as long as its run budget allows.
@@ -205,6 +233,9 @@ pub(crate) async fn call_plugin(
         active: true,
     };
 
+    // The lane is read before the send: the connection may be gone by the
+    // time `mark_sent` fails, and the hold belongs to the file's lane.
+    let lane = hold_max.and_then(|_| state.lane_of(conn_id));
     if tx.send(request.to_string()).is_err() {
         // guard drops here and cancels the just-registered pending entry.
         return (id, CallOutcome::NotConnected);
@@ -216,10 +247,17 @@ pub(crate) async fn call_plugin(
     // The mark is set under the lane lock. If it fails, either the connection
     // closed between the send and now (no hold, no late-result entry), or the
     // plugin already replied and `resolve` took the entry. A waiting reply
-    // wins: the job ran, so the caller must see its outcome.
-    if hold_max.is_some() && !state.mark_sent(id, conn_id) {
-        guard.active = false;
-        return (id, outcome_when_mark_sent_failed(&mut rx));
+    // wins: the job ran, so the caller must see its outcome. With no reply,
+    // the frame was sent, so the job may run: `started_unknown`.
+    after_send(id);
+    if let Some(max) = hold_max {
+        if !state.mark_sent(id, conn_id) {
+            guard.active = false;
+            return (
+                id,
+                outcome_when_mark_sent_failed(state, lane.as_ref(), id, max, &mut rx),
+            );
+        }
     }
 
     let outcome = match tokio::time::timeout(wait, rx).await {
@@ -258,33 +296,98 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn a_reply_resolved_before_mark_sent_reaches_the_caller() {
-        // Drives the state directly: the plugin replies after the send and
-        // before `mark_sent` runs, so `resolve` takes the entry first.
-        let state = Arc::new(AppState::with_timeout(Duration::from_millis(100)));
-        let (tx, _out) = mpsc::unbounded_channel::<String>();
-        let conn = state.add_connection(tx);
+    /// A keyed connection and its lane. The hook of `call_plugin_with` puts
+    /// an event into the gap between the send and `mark_sent`.
+    fn keyed_conn() -> (
+        Arc<AppState>,
+        u64,
+        mpsc::UnboundedSender<String>,
+        mpsc::UnboundedReceiver<String>,
+        Arc<crate::lane::LaneCell>,
+    ) {
+        let state = Arc::new(AppState::with_timeout(Duration::from_millis(200)));
+        let (tx, out) = mpsc::unbounded_channel::<String>();
+        let conn = state.add_connection(tx.clone());
         state.set_connection_info(conn, "fk".to_owned(), "File".to_owned());
-        let (id, mut rx, _started) = state
-            .register_pending_kind(conn, Some(Duration::from_secs(30)))
-            .expect("live");
-        state.resolve(id, conn, json!({"ok": true, "result": 7}));
-        assert!(!state.mark_sent(id, conn), "the entry is gone");
-        match outcome_when_mark_sent_failed(&mut rx) {
+        let cell = state.lane_of(conn).expect("lane");
+        (state, conn, tx, out, cell)
+    }
+
+    fn write_job() -> Value {
+        json!({"type": "EXECUTE", "timeoutMs": 30000})
+    }
+
+    #[tokio::test]
+    async fn call_plugin_returns_a_reply_that_arrives_before_mark_sent() {
+        let (state, conn, tx, _out, _cell) = keyed_conn();
+        let s2 = state.clone();
+        let (_id, outcome) = call_plugin_with(
+            &state,
+            conn,
+            &tx,
+            write_job(),
+            Duration::from_millis(200),
+            move |id| s2.resolve(id, conn, json!({"ok": true, "result": 7})),
+        )
+        .await;
+        match outcome {
             CallOutcome::Reply(v) => assert_eq!(v["result"], json!(7)),
             _ => panic!("the waiting reply must reach the caller"),
         }
-        // A closed connection with no reply is still a disconnect.
-        let (id2, mut rx2, _s2) = state
-            .register_pending_kind(conn, Some(Duration::from_secs(30)))
-            .expect("live");
-        state.remove_connection(conn);
-        assert!(!state.mark_sent(id2, conn));
-        assert!(matches!(
-            outcome_when_mark_sent_failed(&mut rx2),
-            CallOutcome::Disconnected(false)
-        ));
+    }
+
+    #[tokio::test]
+    async fn call_plugin_gives_started_unknown_and_a_hold_when_the_open_lane_loses_its_connection()
+    {
+        // A queued waiter keeps the lane open for the reconnect grace.
+        let (state, conn, tx, _out, cell) = keyed_conn();
+        let _waiter = {
+            cell.lock().write_busy = true;
+            crate::lane::enter_write(&cell, "other")
+        };
+        let s2 = state.clone();
+        let (id, outcome) = call_plugin_with(
+            &state,
+            conn,
+            &tx,
+            write_job(),
+            Duration::from_millis(200),
+            move |_| s2.remove_connection(conn),
+        )
+        .await;
+        assert!(matches!(outcome, CallOutcome::Disconnected(true)));
+        assert!(!cell.lock().closed);
+        assert_eq!(cell.lock().hold, Some(crate::lane::Hold { id }));
+        assert_eq!(state.late.lookup(id), crate::late::Lookup::Running);
+    }
+
+    #[tokio::test]
+    async fn call_plugin_gives_started_unknown_and_no_hold_when_the_lane_closes() {
+        let (state, conn, tx, _out, cell) = keyed_conn();
+        let s2 = state.clone();
+        let (id, outcome) = call_plugin_with(
+            &state,
+            conn,
+            &tx,
+            write_job(),
+            Duration::from_millis(200),
+            move |_| s2.remove_connection(conn),
+        )
+        .await;
+        assert!(matches!(outcome, CallOutcome::Disconnected(true)));
+        assert!(cell.lock().closed);
+        assert_eq!(cell.lock().hold, None);
+        assert_eq!(state.late.lookup(id), crate::late::Lookup::Unknown);
+    }
+
+    #[tokio::test]
+    async fn call_plugin_keeps_not_connected_for_a_write_that_was_never_sent() {
+        let (state, conn, tx, out, cell) = keyed_conn();
+        drop(out); // the send fails
+        let (_id, outcome) =
+            call_plugin(&state, conn, &tx, write_job(), Duration::from_millis(200)).await;
+        assert!(matches!(outcome, CallOutcome::NotConnected));
+        assert_eq!(cell.lock().hold, None);
     }
 
     #[tokio::test]
