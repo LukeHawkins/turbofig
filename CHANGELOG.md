@@ -7,6 +7,8 @@ Releases are listed below, newest first. Unreleased changes go under [Unreleased
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-30
+
 ### Added
 
 - A per-job log. The daemon writes one JSON line per finished plugin job to
@@ -17,96 +19,54 @@ Releases are listed below, newest first. Unreleased changes go under [Unreleased
 - A per-call run budget. `execute` and `screenshot` take an optional `timeoutMs`
   (1000 to 600000, default 30000) on MCP, `POST /job` and the file bridge.
   `turbofig js --timeout <seconds>` (1 to 600) sets it from the command line.
-  A job that needs more than 30 s no longer needs a daemon-wide setting.
 - `turbofig js --client <role>` (or `TURBOFIG_CLIENT`, or a `client` field in
   a bridge job) names an agent for fair turns on a shared file.
-- `turbofig js --max-wait <seconds>` (or `maxWaitMs` on `execute`) caps how
-  long a job waits in the daemon's queue (default: 95 s minus the job's run
-  budget, at least 5 s). A job past it gets
+- `turbofig js --max-wait <seconds>` (or `maxWaitMs` on `execute`, `screenshot`
+  and `get_selection`) caps how long a job waits in the daemon's queue. The
+  default is 95 s minus the run budget, at least 5 s. A job past it gets
   `not_started` with reason `max_wait`: it never ran.
-
-- Agent guides (`--guide`, `guide.md`, MCP prompt, `skills/file-bridge.md`, `docs/agents.md`)
-  now tell agents to use one file or page per group, to batch operations, to
-  set a small screenshot `maxDim`, to pass `--client`, and to look up a
-  `started_unknown` write by `requestId` instead of resending it.
-
-- Late results. When a write job ends `started_unknown`, the reply now carries
-  `requestId`, and the daemon keeps the job's real result when the plugin
-  sends it (`LATE_RESULT`). `status` with `requestId` (`{"op":"status","requestId":N}`
+- Late results. When a write job ends `started_unknown`, the reply carries
+  `requestId`. The daemon keeps the job's real result when the plugin sends it
+  (`LATE_RESULT`). `status` with `requestId` (`{"op":"status","requestId":N}`
   through `turbofig js`) returns `running`, `done` with the reply, or `unknown`.
-  The file's next write job waits until that result arrives (or at most 60 s),
-  so two writes never run at once after a timeout. An old plugin still works:
-  the wait then ends at the time limit. A read has no `requestId`: it is always
-  safe to retry. `jobs.log` marks such a job with `"hold":true`.
+  The file's next write job waits for that result (60 s at most), so two
+  writes never run at once. An old plugin still works: the wait then ends at
+  the time limit. A read has no `requestId`: it is always safe to retry.
+  `jobs.log` marks such a job with `"hold":true`.
+- The agent guides (`--guide`, `guide.md`, MCP prompt, `skills/file-bridge.md`,
+  `docs/agents.md`) tell agents to use one file or page per group, to batch
+  operations, to set a small screenshot `maxDim`, to pass `--client`, and to
+  look up a `started_unknown` write by `requestId` instead of resending it.
 
 ### Changed
 
-- The plugin panel no longer shows a session line. In MCP mode the status reads
-  "Connected to daemon (MCP)" in blue, so the panel does not scroll.
-- The daemon sends one `execute` at a time per file and queues the rest,
-  one job per agent in turn. A job's run budget now starts when it is sent,
-  so a job behind other jobs no longer runs out of time mid-run
-  (`started_unknown`), and agents no longer get `busy` and race to resend.
-  The default queue wait is 95 s minus the job's run budget (at least 5 s), so
-  the total wait of `turbofig js` stays near 101 s for a run budget up to 90 s,
-  under the 120 s an agent's shell tool allows one command.
+- The daemon sends one job at a time per file and queues the rest, one job per
+  agent in turn. `screenshot` and `get_selection` use the same slot and queue
+  as `execute`. A job's run budget starts when the job is sent, so a job behind
+  other jobs no longer ends `started_unknown` mid-run. `busy` now means only a
+  full queue (256 jobs). `TURBOFIG_MAX_INFLIGHT` only sets the queue depth at
+  which `status` reports `saturated`.
+- A write job that is sent and has no reply by its deadline (for example when
+  it blocks the Figma main thread) now ends `started_unknown` with `requestId`
+  and a write hold, not `not_started`. The job ran, so a retry made a
+  duplicate. `not_started` now means the job was never sent, or the plugin said
+  it did not run it.
 - A UI reconnect keeps the queued jobs: they go to the new connection. An
   upgrade drain answers queued jobs `not_started` with reason `draining`.
-- `screenshot` and `get_selection` take the same one slot per file and wait in
-  the same queue as `execute`. Before, reads ran in the plugin queue ahead of
-  the next write and used up its run budget. `busy` now means only a full queue
-  (256 jobs). `TURBOFIG_MAX_INFLIGHT` limits nothing any more: it sets the
-  queue depth at which `status` reports `saturated`.
 - A file whose Figma main thread is blocked fails its queued jobs at once
-  with `not_started`, reason `lane_stalled`, instead of one by one. The daemon
-  sends a `STATUS` probe when a job passes its run budget; the running job is
-  never failed by it. `turbofig_status` shows `"stalled":true` for the file.
-- The HTTP port holds up to 256 connections (was 64): calls that wait in the
-  write queue keep their connection open, and 20 files with 5 agents each
-  need about 100.
-
-### Fixed
-
-- A write job that blocks the Figma main thread past its run budget now gets
-  `started_unknown` with `requestId` and a write hold, not `not_started`. The
-  job ran, so a retry made a duplicate. A write job that was sent counts as
-  started even when no `STARTED` frame arrived. `not_started` now means the job
-  was never sent, or the plugin said it did not run it.
-- `turbofig js --shot` prints line 1 before the screenshot job starts, so a
-  shell timeout during the screenshot never hides a result. The screenshot job
-  takes the rest of the 95 s total as its queue wait, and carries `client` and
-  `timeoutMs` from the execute. `screenshot` and `get_selection` jobs now honor
-  `maxWaitMs` on `POST /job` and the file bridge.
-- A file no longer stays `lane_stalled` after its job answered. A job reply
-  that arrives just before the stall probe is handled now ends the stall.
+  with `not_started`, reason `lane_stalled`. The daemon sends a `STATUS` probe
+  when a job passes its run budget. The running job is never failed by it.
+  `turbofig_status` shows `"stalled":true` for the file.
+- `turbofig js --shot` prints line 1 before the screenshot job starts. When
+  the time spent plus the screenshot's run budget passes 110 s, line 2 is
+  `shot_failed` with reason `no_time` and no screenshot is sent. The total
+  wait of `turbofig js` stays under the 120 s an agent's shell tool allows.
+- The plugin panel has no session line. In MCP mode the status reads
+  "Connected to daemon (MCP)" in blue.
+- The HTTP port holds up to 256 connections (was 64), because queued calls
+  keep their connection open.
 - A screenshot frees the file's plugin slot when the plugin replies, not after
-  the daemon has decoded, resized and saved the image. The next write no
-  longer waits for that work.
-- A UI reconnect while the file's lane stays open no longer answers a write
-  that was sent but had no `STARTED` yet with `not_started` (safe to retry).
-  The plugin may already hold it, so the reply is `started_unknown` with a
-  `requestId`, and the file's write slot is held until its late result.
-- The late-result map no longer drops a job that still holds a file's write
-  slot when 64 jobs are recorded. A finished job goes first. The map holds at
-  most 256 entries.
-- A late-result entry that is still `Running` after 60 s no longer pushes out
-  a reply that has arrived. No write hold lasts that long. Jobs from an old
-  plugin never send a late result, and 64 of them made a finished reply look
-  `unknown`.
-- A write job whose connection closed just after the send no longer gets a
-  `started_unknown` with a `requestId` that `status` cannot find, and no longer
-  sets a write hold for a job the plugin never got. The sent mark is now set
-  under the lane lock. If the connection is gone, the reply is a disconnect
-  that did not start.
-- A UI reconnect no longer sets a write hold for a write job that was
-  registered but not yet sent. Only a sent job holds the file's write slot.
-- `turbofig js --shot` no longer runs a screenshot that would pass the 120 s
-  shell limit. When line 1 took so long that the time spent plus the
-  screenshot's run budget passes 110 s, line 2 is `shot_failed` with reason
-  `no_time` and no screenshot job is sent.
-- The agent guide and `turbofig js --help` gave 60 s as the `--max-wait`
-  default. The default is 95 s minus the run budget (65 s with the default
-  budget).
+  the daemon has saved the image.
 
 ## [0.2.2] - 2026-11-30
 
