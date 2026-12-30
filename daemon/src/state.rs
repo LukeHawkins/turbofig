@@ -607,24 +607,15 @@ impl AppState {
             // A write job that had started and loses its connection may
             // still run in the plugin (the plugin's main thread outlives a
             // UI reconnect): hold the write slot and expect its late result,
-            // as for a timeout. When the lane stays open for a reconnect, a
-            // write that was sent but has no `STARTED` yet counts too: the
-            // plugin may hold it already, so a retry could run it twice.
-            // Its caller then sees `started_unknown`, not `not_started`.
-            let stays_open = !cell.key.is_empty()
-                && tokio::runtime::Handle::try_current().is_ok()
-                && (!lane.queue.is_empty() || lane.hold.is_some() || lane.conns.len() > 1);
+            // as for a timeout. A sent write counts as started (`mark_sent`,
+            // DECISIONS #61), so its caller sees `started_unknown`. An entry
+            // not marked yet was never sent: it holds nothing.
             let lost: Vec<(u64, Duration)> = lane
                 .pending
                 .iter()
                 .filter(|(_, e)| e.conn_id == conn_id)
-                .filter(|(_, e)| stays_open || e.started.load(Ordering::SeqCst))
-                .filter_map(|(id, e)| {
-                    e.hold_max.map(|max| {
-                        e.started.store(true, Ordering::SeqCst);
-                        (*id, max)
-                    })
-                })
+                .filter(|(_, e)| e.started.load(Ordering::SeqCst))
+                .filter_map(|(id, e)| e.hold_max.map(|max| (*id, max)))
                 .collect();
             for (id, max) in lost {
                 self.note_unknown(cell, &mut lane, id, max);
@@ -2123,6 +2114,7 @@ mod tests {
         let (id, wait, started) = state
             .register_pending_kind(conn, Some(Duration::from_secs(30)))
             .expect("live");
+        assert!(state.mark_sent(id, conn), "the write was sent");
         let _waiter = {
             let mut lane = cell.lock();
             lane.write_busy = true;
@@ -2164,6 +2156,23 @@ mod tests {
         assert!(wait2.await.is_err());
         assert_eq!(cell2.lock().hold, None);
         assert_eq!(state.late.lookup(id2), crate::late::Lookup::Unknown);
+    }
+
+    #[tokio::test]
+    async fn a_write_not_yet_sent_sets_no_hold_when_its_lane_stays_open() {
+        // A second connection keeps the lane open. The entry is registered
+        // but not sent (`mark_sent` has not run), so the plugin never got it.
+        let (state, conn, cell, _rx) = keyed("fk");
+        let (tx2, _rx2) = mpsc::unbounded_channel::<String>();
+        let second = state.add_connection(tx2);
+        state.set_connection_info(second, "fk".to_owned(), "File".to_owned());
+        let (id, wait, _started) = state
+            .register_pending_kind(conn, Some(Duration::from_secs(30)))
+            .expect("live");
+        state.remove_connection(conn);
+        assert!(wait.await.is_err());
+        assert_eq!(cell.lock().hold, None);
+        assert_eq!(state.late.lookup(id), crate::late::Lookup::Unknown);
     }
 
     #[tokio::test]

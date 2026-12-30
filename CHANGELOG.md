@@ -96,6 +96,8 @@ Releases are listed below, newest first. Unreleased changes go under [Unreleased
   sets a write hold for a job the plugin never got. The sent mark is now set
   under the lane lock. If the connection is gone, the reply is a disconnect
   that did not start.
+- A UI reconnect no longer sets a write hold for a write job that was
+  registered but not yet sent. Only a sent job holds the file's write slot.
 - The agent guide and `turbofig js --help` gave 60 s as the `--max-wait`
   default. The default is 95 s minus the run budget (65 s with the default
   budget).
