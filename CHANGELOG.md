@@ -41,6 +41,8 @@ Releases are listed below, newest first. Unreleased changes go under [Unreleased
 
 ### Changed
 
+- The plugin panel no longer shows a session line. In MCP mode the status reads
+  "Connected to daemon (MCP)" in blue, so the panel does not scroll.
 - The daemon sends one `execute` at a time per file and queues the rest,
   one job per agent in turn. A job's run budget now starts when it is sent,
   so a job behind other jobs no longer runs out of time mid-run

@@ -16,7 +16,6 @@ import {
   decideFrame,
   fillAgentPrompt,
   formatLogEntry,
-  formatSession,
   generateNonce,
   hasPairingToken,
   healthAfterClose,
@@ -99,8 +98,6 @@ let daemonBridgeDirCustom = "";
 
 // Resolve panel elements once on load.
 const connStatusEl = document.getElementById("conn-status") as HTMLElement;
-const sessionLineEl = document.getElementById("session-line") as HTMLElement;
-const sessionRowEl = document.getElementById("session-row") as HTMLElement;
 const pluginVersionEl = document.getElementById("plugin-version") as HTMLElement;
 const staleWarningEl = document.getElementById("stale-warning") as HTMLElement;
 const staleTextEl = document.getElementById("stale-text") as HTMLElement;
@@ -155,7 +152,6 @@ let ws: WebSocket | null = null;
 let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
 /** Daemon version received on WELCOME. Used for the stale-version check. */
 let daemonVersion = "";
-let activeSessionId = "";
 let activityLog: string[] = [];
 /** True once the first PORT (the reply to READY) has arrived and connect() has run. */
 let hasConnectedOnce = false;
@@ -229,6 +225,15 @@ function daemonReady(): boolean {
 /** Highlights the active Connection segment and disables the control while the daemon is away. */
 function showConnectionMode(): void {
   const ready = daemonReady();
+  /* Keep the connected label in step with the mode (MCP adds a suffix). */
+  if (
+    connStatusEl &&
+    lastConnState === "connected" &&
+    connStatusEl.className.startsWith("connected")
+  ) {
+    connStatusEl.textContent = connLabel("connected");
+    connStatusEl.className = connClass("connected");
+  }
   for (const el of modeSegEls) {
     const on = el.dataset.mode === connectionMode;
     el.classList.toggle("selected", on);
@@ -331,6 +336,17 @@ async function maybeCheckForUpdate(): Promise<void> {
   }
 }
 
+/** Status label for a state. A connected link in MCP mode adds " (MCP)". */
+function connLabel(state: string): string {
+  const base = CONN_LABELS[state] ?? state;
+  return state === "connected" && connectionMode === "mcp" ? `${base} (MCP)` : base;
+}
+
+/** Status class for a state. A connected link in MCP mode adds "mcp" for the blue colour. */
+function connClass(state: string): string {
+  return state === "connected" && connectionMode === "mcp" ? `${state} mcp` : state;
+}
+
 /** Updates the connection status element from a WS lifecycle event. */
 /** Handshake health across reconnects (sticky status text). */
 let linkHealth: LinkHealth = INITIAL_LINK_HEALTH;
@@ -341,8 +357,8 @@ function setConnStatus(event: "open" | "close" | "error" | "attempt"): void {
   lastConnState = state;
   if (connStatusEl) {
     const override = event === "open" ? null : statusOverride(linkHealth);
-    connStatusEl.textContent = override ?? CONN_LABELS[state] ?? state;
-    connStatusEl.className = state;
+    connStatusEl.textContent = override ?? connLabel(state);
+    connStatusEl.className = connClass(state);
   }
   refreshReload();
 }
@@ -352,17 +368,6 @@ function updateFileDisplay(): void {
   const hasKey = Boolean(latestFileInfo?.fileKey);
   if (copyFilekeyBtn) copyFilekeyBtn.style.display = hasKey ? "" : "none";
   if (copyConnectBtn) copyConnectBtn.style.display = hasKey ? "" : "none";
-}
-
-/** Refreshes the session display from the latest active session id. */
-function updateSessionDisplay(): void {
-  if (!sessionRowEl || !sessionLineEl) return;
-  if (!activeSessionId) {
-    sessionRowEl.style.display = "none";
-  } else {
-    sessionRowEl.style.display = "";
-    sessionLineEl.textContent = formatSession(activeSessionId);
-  }
 }
 
 /**
@@ -731,13 +736,6 @@ function connect(): void {
       connectionMode = modeAfterDaemonFrame(connectionMode, parsed);
       showConnectionMode();
       return;
-    }
-    /* Read the active session id from a request that carries a real one.
-       A file-bridge call sends an empty session id. Keep the last real
-       session so a bridge call does not clear the session display. */
-    if (typeof parsed.sessionId === "string" && parsed.sessionId !== "") {
-      activeSessionId = parsed.sessionId;
-      updateSessionDisplay();
     }
     /* Append request types to the activity log. activityLog is the source of
        truth for the cap; the DOM append is purely incremental (see

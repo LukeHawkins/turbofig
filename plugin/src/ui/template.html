@@ -17,6 +17,7 @@
         --border: var(--figma-color-border, #e6e6e6);
         --icon: var(--figma-color-icon, #333333);
         --c-connected: var(--figma-color-icon-success, #1e6b3a);
+        --c-mcp: var(--figma-color-text-brand, #0d99ff);
         --c-reconnecting: var(--figma-color-icon-warning, #9a4d00);
         --c-offline: var(--figma-color-icon-danger, #b91c1c);
 
@@ -235,6 +236,12 @@
       }
       #conn-status.connected::before {
         background: var(--c-connected);
+      }
+      #conn-status.connected.mcp {
+        color: var(--c-mcp);
+      }
+      #conn-status.connected.mcp::before {
+        background: var(--c-mcp);
       }
       #conn-status.reconnecting {
         color: var(--c-reconnecting);
@@ -554,18 +561,6 @@
         min-width: 0;
       }
 
-      /* === SESSION ROW =================================================== */
-      .session-row {
-        display: flex;
-        align-items: center;
-        gap: var(--sp-2);
-      }
-
-      #session-line {
-        font-size: 14px;
-        color: var(--text);
-      }
-
       /* === BACK BUTTON =================================================== */
       .back-btn {
         display: inline-flex;
@@ -787,7 +782,7 @@
     </style>
   </head>
   <body>
-    <!-- Main screen: wordmark, connection status, file row, session row. -->
+    <!-- Main screen: wordmark, connection status, file row. -->
     <section id="screen-main" class="screen active">
       <header class="panel-header">
         <span class="wordmark">turbofig</span>
@@ -817,12 +812,6 @@
             <path d="M8.5 5.5a3 3 0 0 0-4 0L3 7a3 3 0 0 0 4.243 4.243L8.5 10" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/>
           </svg>
         </button>
-      </div>
-
-      <!-- Session row: visible only when a Claude session is active. -->
-      <div id="session-row" class="session-row" style="display:none">
-        <span class="row-label">Session</span>
-        <span id="session-line"></span>
       </div>
 
       <!-- Footer: text nav links pushed to the bottom of the panel. -->

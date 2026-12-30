@@ -13,7 +13,6 @@ import {
   decideFrame,
   fillAgentPrompt,
   formatLogEntry,
-  formatSession,
   generateNonce,
   handleChallenge,
   hasPairingToken,
@@ -131,28 +130,6 @@ describe("connStateFromEvent", () => {
       const r = connStateFromEvent(event, attempt);
       expect(r.label.length).toBeGreaterThan(0);
     }
-  });
-});
-
-describe("formatSession", () => {
-  test("returns No active session when empty", () => {
-    expect(formatSession("")).toBe("No active session");
-  });
-
-  test("returns short id unchanged", () => {
-    expect(formatSession("abc123")).toBe("abc123");
-  });
-
-  test("returns id unchanged at exactly 12 characters", () => {
-    expect(formatSession("123456789012")).toBe("123456789012");
-  });
-
-  test("truncates id at 13 characters with ...", () => {
-    expect(formatSession("1234567890123")).toBe("123456789012...");
-  });
-
-  test("truncates long id with ...", () => {
-    expect(formatSession("abcdefghijklmnopq")).toBe("abcdefghijkl...");
   });
 });
 

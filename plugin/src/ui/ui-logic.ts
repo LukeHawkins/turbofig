@@ -37,17 +37,6 @@ export function connStateFromEvent(event: WsEvent, attempt: number): ConnStateRe
   return { state: "reconnecting", label: "Reconnecting..." };
 }
 
-/**
- * Returns a display string for the active MCP session id.
- * Returns "No active session" when sessionId is empty.
- * Truncates ids longer than 12 characters with "..." appended.
- */
-export function formatSession(sessionId: string): string {
-  if (!sessionId) return "No active session";
-  if (sessionId.length > 12) return `${sessionId.slice(0, 12)}...`;
-  return sessionId;
-}
-
 /** Daemon request types that the UI relays and records in the activity log. */
 export const REQUEST_TYPES = ["STATUS", "EXECUTE", "GET_SELECTION", "SCREENSHOT"] as const;
 
