@@ -204,8 +204,12 @@ pub(crate) async fn call_plugin(
     // a STARTED frame ever arrives (DECISIONS #61). A plugin that blocks its
     // main thread cannot post STARTED before the job ends, yet the job runs.
     // Only the plugin's own `not_started` reply proves a job did not run.
-    if hold_max.is_some() {
-        started.store(true, Ordering::SeqCst);
+    // The mark is set under the lane lock. If the connection closed between
+    // the send and now, the entry is gone and its removal set no hold: report
+    // a disconnect that did not start, with no hold and no late-result entry.
+    if hold_max.is_some() && !state.mark_sent(id, conn_id) {
+        guard.active = false;
+        return (id, CallOutcome::Disconnected(false));
     }
 
     let outcome = match tokio::time::timeout(wait, rx).await {

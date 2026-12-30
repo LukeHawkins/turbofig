@@ -91,6 +91,11 @@ Releases are listed below, newest first. Unreleased changes go under [Unreleased
   a reply that has arrived. No write hold lasts that long. Jobs from an old
   plugin never send a late result, and 64 of them made a finished reply look
   `unknown`.
+- A write job whose connection closed just after the send no longer gets a
+  `started_unknown` with a `requestId` that `status` cannot find, and no longer
+  sets a write hold for a job the plugin never got. The sent mark is now set
+  under the lane lock. If the connection is gone, the reply is a disconnect
+  that did not start.
 - The agent guide and `turbofig js --help` gave 60 s as the `--max-wait`
   default. The default is 95 s minus the run budget (65 s with the default
   budget).

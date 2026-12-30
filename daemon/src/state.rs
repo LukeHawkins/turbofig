@@ -1115,6 +1115,27 @@ impl AppState {
         Some((id, rx, started))
     }
 
+    /// Marks the pending write `id` on `conn_id` as sent, under the lane
+    /// lock. True when the entry is still there. False when it is gone: the
+    /// connection closed between the send and this call, and the removal
+    /// already answered or dropped the entry without a hold. The caller then
+    /// reports `Disconnected(false)`. The registry lock stays held, as in
+    /// `cancel_pending`, so the entry cannot move lanes in between.
+    pub(crate) fn mark_sent(&self, id: u64, conn_id: u64) -> bool {
+        let connections = self.connections.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(conn) = connections.get(&conn_id) else {
+            return false;
+        };
+        let lane = conn.lane.lock();
+        match lane.pending.get(&id) {
+            Some(entry) if entry.conn_id == conn_id => {
+                entry.started.store(true, Ordering::SeqCst);
+                true
+            }
+            _ => false,
+        }
+    }
+
     /// Record that the plugin has dequeued and begun running the job tagged
     /// `id`, i.e. a STARTED frame arrived on `conn_id`. Only sets the flag
     /// when `conn_id` matches the connection the request was registered
@@ -2120,6 +2141,29 @@ mod tests {
         );
         assert_eq!(cell.lock().hold, Some(crate::lane::Hold { id }));
         assert_eq!(state.late.lookup(id), crate::late::Lookup::Running);
+    }
+
+    #[tokio::test]
+    async fn mark_sent_marks_a_live_entry_and_refuses_a_gone_one() {
+        let (state, conn, _cell, _rx) = keyed("fk");
+        let (id, _wait, started) = state
+            .register_pending_kind(conn, Some(Duration::from_secs(30)))
+            .expect("live");
+        assert!(!started.load(Ordering::SeqCst));
+        assert!(state.mark_sent(id, conn));
+        assert!(started.load(Ordering::SeqCst));
+        // The connection closes in the gap between the send and `mark_sent`:
+        // the removal ran first, so the entry is gone and no hold is set.
+        let (state, conn, cell2, _rx2) = keyed("fk");
+        let (id2, wait2, started2) = state
+            .register_pending_kind(conn, Some(Duration::from_secs(30)))
+            .expect("live");
+        state.remove_connection(conn);
+        assert!(!state.mark_sent(id2, conn));
+        assert!(!started2.load(Ordering::SeqCst));
+        assert!(wait2.await.is_err());
+        assert_eq!(cell2.lock().hold, None);
+        assert_eq!(state.late.lookup(id2), crate::late::Lookup::Unknown);
     }
 
     #[tokio::test]
